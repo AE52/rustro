@@ -48,6 +48,26 @@ pub fn status_of_event(event: &Value) -> Option<Status> {
     })
 }
 
+/// The conversation that an event belongs to. None: nothing was said in it yet, so there is nothing to go on with.
+pub fn conversation_of_event(event: &Value) -> Option<&str> {
+    event["session_id"].as_str().filter(|_| event["hook_event_name"] != "SessionStart")
+}
+
+/// A name of a conversation that can stand on a command line without being taken for an option.
+pub fn is_conversation(name: &str) -> bool {
+    name.len() <= 64 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The program and its arguments to go on with a conversation. None: the agent cannot.
+pub fn continue_command(name: &str, conversation: &str, hook: Option<&Path>) -> Option<Vec<String>> {
+    if name != "claude" || !is_conversation(conversation) {
+        return None;
+    }
+    let mut argv = command(name, None, hook)?;
+    argv.extend(["--resume".to_owned(), conversation.to_owned()]);
+    Some(argv)
+}
+
 /// The program and its arguments. None: no such agent, or it takes no first message. `hook` is the program that agents
 /// tell what they do, if they can.
 pub fn command(name: &str, prompt: Option<&str>, hook: Option<&Path>) -> Option<Vec<String>> {
@@ -113,6 +133,18 @@ mod tests {
         let hook = &settings["hooks"]["Stop"][0]["hooks"][0];
         assert_eq!((hook["command"].as_str(), hook["args"][0].as_str()), (Some("/a b/rustro"), Some("hook")));
         assert_eq!(command("codex", None, Some(Path::new("/x"))).unwrap(), ["codex"]);
+    }
+
+    #[test]
+    fn a_conversation_is_gone_on_with() {
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        assert_eq!(continue_command("claude", id, None).unwrap(), ["claude", "--resume", id]);
+        for bad in ["", "--help", "-x", "a b", "a;b", "../a"] {
+            assert_eq!(continue_command("claude", bad, None), None, "{bad:?}");
+        }
+        assert_eq!(continue_command("shell", id, None), None);
+        assert_eq!(conversation_of_event(&json!({"hook_event_name": "SessionStart", "session_id": id})), None);
+        assert_eq!(conversation_of_event(&json!({"hook_event_name": "Stop", "session_id": id})), Some(id));
     }
 
     #[test]

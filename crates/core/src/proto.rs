@@ -82,6 +82,12 @@ pub enum Request {
     Stop {
         session: u32,
     },
+    /// Goes on with the conversation of a session that has ended, in a new session that takes its place.
+    Continue {
+        session: u32,
+        cols: u16,
+        rows: u16,
+    },
     /// The text on the screen of a session.
     Read {
         session: u32,
@@ -90,6 +96,9 @@ pub enum Request {
     Report {
         session: u32,
         status: Status,
+        /// The agent's own name for the conversation, once there is something in it.
+        #[serde(default)]
+        conversation: Option<String>,
     },
     /// Forgets a session that has ended.
     Close {
@@ -209,6 +218,9 @@ pub struct SessionInfo {
     pub status: Status,
     pub created: u64,
     pub exit_code: Option<u32>,
+    /// Its conversation can be gone on with after it has ended.
+    #[serde(default)]
+    pub can_continue: bool,
 }
 
 pub fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
