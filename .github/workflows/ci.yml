@@ -81,3 +81,21 @@ jobs:
         with:
           key: ${{ matrix.run }}
       - run: ${{ matrix.command }}
+
+  window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libasound2-dev xvfb xauth openbox xdotool xclip imagemagick mesa-vulkan-drivers fonts-dejavu-core
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p rustro -p rustro-app --locked
+      - run: xvfb-run -a -s "-screen 0 1280x800x24" crates/app/tests/window.sh target/debug pictures
+      - if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: window
+          path: pictures

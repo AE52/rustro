@@ -310,7 +310,7 @@ impl Render for Changes {
                 },
             ))
             .children(self.problem.clone().map(|p| div().flex_none().p_3().text_color(rgb(colors::WAITING)).child(p)))
-            .child(div().id("files").flex_none().max_h(px(240.)).overflow_y_scroll().p_2().children(files))
+            .when(!self.files.is_empty(), |d| d.child(div().id("files").flex_none().max_h(px(240.)).overflow_y_scroll().p_2().children(files)))
             .when(self.path.is_some(), |d| {
                 let button = |id, text| Root::button(id, text).bg(rgb(colors::RAISED)).when(self.busy, |b| b.opacity(0.5));
                 d.child(
