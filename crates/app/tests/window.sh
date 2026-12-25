@@ -38,7 +38,29 @@ check "a word is chosen and copied" "$(until_ok 'xclip -o -selection clipboard |
 picture 3-chosen
 
 echo three >> notes.txt; echo new > new.txt
-picture 4-changed
+git init -q --bare "$dir/far.git"; git remote add origin "$dir/far.git"
+at 947 19; xdotool click 1; sleep 2.5
+at 900 61; xdotool click 1; sleep 1
+picture 4-changes
+at 763 87; xdotool click 1 # leaves new.txt out
+at 900 129; xdotool click 1; xdotool type --delay 30 'From the window'; picture 5-message; xdotool key Return
+check "the chosen file is committed" "$(until_ok '[ "$(git show --format=%s --name-only | xargs)" = "From the window notes.txt" ]')"
+check "the other one is left out" "$([ "$(git status --porcelain)" = "?? new.txt" ] && echo yes || echo no)"
+sleep 2.5; picture 6-committed
+at 835 134; xdotool click 1
+check "the branch is pushed" "$(until_ok '[ "$(git -C $dir/far.git rev-parse main)" = "$(git rev-parse HEAD)" ]')"
+picture 7-pushed
+at 947 19; xdotool click 1
+
+mkdir .rustro; echo 'echo set-up > made-by-setup' > .rustro/setup; git add -A; git commit -qm setup
+at 229 60; xdotool click 1; sleep 0.5; xdotool type --delay 30 'new job'; xdotool key Return
+tree=$RUSTRO_HOME/worktrees/demo/new-job
+check "a worktree is made" "$(until_ok '[ -e $tree/.rustro/setup ]')"
+picture 8-setup
+check "nothing runs unasked" "$([ -e "$tree/made-by-setup" ] && echo no || echo yes)"
+at 370 130; xdotool click 1
+check "the setup runs once approved" "$(until_ok '[ -e $tree/made-by-setup ]')"
+picture 9-setup-ran
 kill -0 $app 2>/dev/null; check "it still runs" "$([ $? = 0 ] && echo yes || echo no)"
 if grep -qi panicked "$out/app.log"; then check "no panic" no; fi
 kill $app; "$bin/rustro" shutdown
