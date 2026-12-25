@@ -1,5 +1,6 @@
 //! `rustro`: the server, and commands for scripts and agents.
 
+use std::io::Read;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustro_core::client::{Client, Incoming};
 use rustro_core::proto::{Event, Remote, Reply, Request, Status};
 use rustro_core::server::{self, Access, Hub};
-use rustro_core::{Result, err, paths};
+use rustro_core::{Result, agents, err, paths};
 
 const HELP: &str = "\
 rustro server                               run the server (the app starts it by itself)
@@ -19,6 +20,7 @@ rustro worktree remove <project> <folder> [--force]
 rustro start <folder> <agent> [message]     agent: claude, codex, gemini, opencode, aider, shell
 rustro send <session> <text>                types the text and Enter
 rustro wait <session> [seconds]             until it does not work any more
+rustro show <session>                       the text on its screen
 rustro stop <session>
 rustro changes <folder>
 rustro remote                               whether other devices can connect
@@ -55,6 +57,11 @@ fn run(args: &[&str], json: bool) -> Result<()> {
     let ask = |request| connect().and_then(|(c, _)| c.call(request));
     let reply = match args {
         ["server"] => return serve(),
+        ["hook"] => {
+            // An agent must never be held up or disturbed by this.
+            let _ = report();
+            return Ok(());
+        }
         ["list"] => ask(Request::Watch)?,
         ["project", "add", path] => {
             let path = std::path::absolute(path)?.to_string_lossy().into_owned();
@@ -86,6 +93,7 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             let seconds = seconds.first().map_or(Ok(600), |s| s.parse().or_else(|_| err("the seconds are not a number")))?;
             return wait(number(session)?, Duration::from_secs(seconds));
         }
+        ["show", session] => ask(Request::Read { session: number(session)? })?,
         ["stop", session] => ask(Request::Stop { session: number(session)? })?,
         ["changes", path] => ask(Request::Changes { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
         ["remote"] => ask(Request::GetRemote)?,
@@ -165,12 +173,24 @@ fn wait(id: u32, time: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Passes on what an agent says about itself. It starts this and writes the event to our input.
+fn report() -> Result<()> {
+    let session = std::env::var("RUSTRO_SESSION").or_else(|_| err("not in a session"))?;
+    let mut event = vec![];
+    std::io::stdin().take(16 << 20).read_to_end(&mut event)?;
+    if let Some(status) = agents::status_of_event(&serde_json::from_slice(&event)?) {
+        connect()?.0.call(Request::Report { session: number(&session)?, status })?;
+    }
+    Ok(())
+}
+
 fn serve() -> Result<()> {
     let home = paths::home();
     let (tell, stopped) = channel();
     let hub = Hub::new(&home, move || {
         let _ = tell.send(());
     })?;
+    let hub = hub.with_hook(std::env::current_exe()?);
     let _lock = server::listen(hub.clone(), &home)?;
     // The owner must still get in when the port is taken.
     if let Err(e) = hub.use_remote(rustro_remote::switch(&hub)) {

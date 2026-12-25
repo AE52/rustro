@@ -34,9 +34,13 @@ pub enum Access {
 /// Every request is listed, so a new one cannot be forgotten here.
 fn needs(request: &Request) -> Access {
     match request {
-        Request::Hello { .. } | Request::Watch | Request::Changes { .. } | Request::Diff { .. } | Request::Attach { .. } | Request::Detach { .. } => {
-            Access::Look
-        }
+        Request::Read { .. }
+        | Request::Hello { .. }
+        | Request::Watch
+        | Request::Changes { .. }
+        | Request::Diff { .. }
+        | Request::Attach { .. }
+        | Request::Detach { .. } => Access::Look,
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
         Request::CreateWorktree { .. } | Request::RemoveWorktree { .. } | Request::Start { .. } | Request::Stop { .. } | Request::Close { .. } => {
             Access::Full
@@ -45,6 +49,7 @@ fn needs(request: &Request) -> Access {
         | Request::RemoveProject { .. }
         | Request::NewCode { .. }
         | Request::Devices
+        | Request::Report { .. }
         | Request::GetRemote
         | Request::SetRemote { .. }
         | Request::RemoveDevice { .. }
@@ -60,6 +65,7 @@ pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
 pub struct Hub {
     pub devices: Arc<Devices>,
     remote_file: PathBuf,
+    hook: Option<PathBuf>,
     remote: OnceLock<Switch>,
     store: Mutex<Store>,
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
@@ -77,6 +83,7 @@ impl Hub {
             devices: Arc::new(Devices::open(home)?),
             remote_file: home.join("remote.json"),
             remote: OnceLock::new(),
+            hook: None,
             store: Mutex::new(Store::open(home)?),
             sessions: Default::default(),
             watchers: Default::default(),
@@ -90,6 +97,13 @@ impl Hub {
     pub fn with_worktrees(self: Arc<Self>, dir: PathBuf) -> Arc<Self> {
         let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
         hub.worktrees = dir;
+        Arc::new(hub)
+    }
+
+    /// The program that agents start to say what they do: `rustro`, with `hook` as its argument.
+    pub fn with_hook(self: Arc<Self>, program: PathBuf) -> Arc<Self> {
+        let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
+        hub.hook = Some(program);
         Arc::new(hub)
     }
 
@@ -117,7 +131,10 @@ impl Hub {
         let cwd = self.known(cwd)?;
         let argv = match agent {
             agents::SHELL if prompt.is_none() => None,
-            _ => Some(agents::command(agent, prompt).map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?),
+            _ => Some(
+                agents::command(agent, prompt, self.hook.as_deref())
+                    .map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?,
+            ),
         };
         // Held until the session is in the list: a program that ends at once must be found there.
         let mut sessions = lock(&self.sessions);
@@ -139,6 +156,9 @@ impl Hub {
             }),
         )?;
         sessions.insert(id, session.clone());
+        if self.hook.is_some() && agent == "claude" {
+            session.expect_report();
+        }
         drop(sessions);
         let info = session.info();
         self.tell(Event::Session(info.clone()));
@@ -217,6 +237,11 @@ impl Hub {
             }
             Request::Stop { session } => {
                 self.session(session)?.stop();
+                Reply::Done
+            }
+            Request::Read { session } => Reply::Text(self.session(session)?.text()),
+            Request::Report { session, status } => {
+                self.session(session)?.report(status);
                 Reply::Done
             }
             Request::Close { session } => {

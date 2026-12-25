@@ -192,6 +192,7 @@ fn each_level_may_only_do_its_part() {
     talk.typed(id, b"echo from-talk; stty size\r").unwrap();
     until(&incoming, &mut screen, id, "24 80");
     assert!(!screen.text().contains("from-look"));
+    assert!(matches!(look.call(Request::Read { session: id }).unwrap(), Reply::Text(t) if t.contains("24 80")));
     let mut other = Screen::new(Size::new(80, 24));
     until(&seen, &mut other, id, "24 80");
 
@@ -264,5 +265,27 @@ fn every_client_is_told_the_size() {
             size = now;
         }
     }
+    s.hub.stop_all();
+}
+
+#[test]
+fn an_agent_that_reports_is_believed() {
+    let s = setup();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    c.call(Request::Watch).unwrap();
+    let id = shell(&c, &s.repo);
+    for status in [Status::Working, Status::Waiting, Status::Idle] {
+        c.call(Request::Report { session: id, status }).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the report is passed on") {
+                Incoming::Event(Event::Session(i)) if i.id == id && i.status == status => break,
+                _ => {}
+            }
+        }
+    }
+    let (full, _in) = join(&s, Access::Full);
+    assert!(full.call(Request::Report { session: id, status: Status::Working }).is_err(), "only from this machine");
     s.hub.stop_all();
 }

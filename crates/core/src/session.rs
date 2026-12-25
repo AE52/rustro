@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use crate::outbox::Outbox;
 use crate::proto::{SessionInfo, Status, screen_frame};
 use crate::screen::{Screen, Size};
 use crate::{Error, Result, agents, err, lock, now};
+
+const SILENT_START: Duration = Duration::from_secs(4);
 
 /// Is told when what others see of the session has changed.
 pub type OnChange = Arc<dyn Fn(&SessionInfo) + Send + Sync>;
@@ -33,6 +36,8 @@ pub struct Session {
     input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     pid: Option<u32>,
+    /// The agent says itself what it does; its title is not asked any more.
+    reports: AtomicBool,
     on_change: OnChange,
 }
 
@@ -100,6 +105,7 @@ impl Session {
             input: Mutex::new(input),
             master: Mutex::new(pair.master),
             pid: child.process_id(),
+            reports: AtomicBool::new(false),
             on_change,
         });
         let me = session.clone();
@@ -129,12 +135,14 @@ impl Session {
             let _ = self.write(told.answers.as_bytes());
         }
         if told.title.is_some() || told.bell {
+            let guess = !self.reports.load(Ordering::Relaxed);
             self.change(|i| {
-                if told.bell && i.agent != agents::SHELL && i.status == Status::Idle {
+                if guess && told.bell && i.agent != agents::SHELL && i.status == Status::Idle {
                     i.status = Status::Waiting;
                 }
                 if let Some(title) = told.title {
-                    if i.agent != agents::SHELL
+                    if guess
+                        && i.agent != agents::SHELL
                         && let Some(status) = agents::status_of_title(&title)
                     {
                         // An agent that asked for something still waits while its title only says that it does not work.
@@ -158,6 +166,32 @@ impl Session {
         if let Some(info) = now {
             (self.on_change)(&info);
         }
+    }
+
+    /// For an agent that reports by itself. One that has not said anything after a while asks something first, such as
+    /// whether it may trust the folder.
+    pub fn expect_report(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(SILENT_START);
+            if let Some(me) = me.upgrade().filter(|me| !me.reports.load(Ordering::Relaxed)) {
+                me.change(|i| {
+                    if i.status == Status::Idle {
+                        i.status = Status::Waiting;
+                    }
+                });
+            }
+        });
+    }
+
+    /// What the agent says that it does.
+    pub fn report(&self, status: Status) {
+        self.reports.store(true, Ordering::Relaxed);
+        self.change(|i| {
+            if i.status != Status::Ended && status != Status::Ended {
+                i.status = status;
+            }
+        });
     }
 
     pub fn info(&self) -> SessionInfo {
