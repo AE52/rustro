@@ -24,6 +24,7 @@ rustro show <session>                       the text on its screen
 rustro continue <session>                   go on with the conversation of an ended one
 rustro stop <session>
 rustro changes <folder>
+rustro setup <folder>                       what the repository wants to run in a new worktree
 rustro remote                               whether other devices can connect
 rustro remote on [port] [host ...]          lets them, through your tunnel or VPN; listens on this machine only
 rustro remote off
@@ -97,6 +98,7 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         ["show", session] => ask(Request::Read { session: number(session)? })?,
         ["continue", session] => ask(Request::Continue { session: number(session)?, cols: 120, rows: 40 })?,
         ["stop", session] => ask(Request::Stop { session: number(session)? })?,
+        ["setup", path] => ask(Request::Setup { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
         ["changes", path] => ask(Request::Changes { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
         ["remote"] => ask(Request::GetRemote)?,
         ["remote", "off"] => ask(Request::SetRemote { remote: None })?,
@@ -153,6 +155,8 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         Reply::Remote(Some(r)) => println!("on: http://localhost:{} {}", r.port, r.hosts.join(" ")),
         Reply::Devices(all) => all.iter().for_each(|d| println!("{}  {:?}  {}", d.id, d.access, d.name)),
         Reply::Text(text) => println!("{text}"),
+        Reply::Setup(None) => println!("nothing"),
+        Reply::Setup(Some(s)) => print!("{}\n{}\n", if s.approved { "approved:" } else { "not approved yet:" }, s.text.trim_end()),
         Reply::Done | Reply::Hello { .. } | Reply::Error(_) => {}
     }
     Ok(())

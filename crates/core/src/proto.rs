@@ -54,6 +54,17 @@ pub enum Request {
         path: String,
         file: String,
     },
+    /// What the repository wants to be run in a new worktree. It runs by itself once this text was approved.
+    Setup {
+        path: String,
+    },
+    /// Approves the text and runs it, if it is still the one in the file.
+    RunSetup {
+        path: String,
+        text: String,
+        cols: u16,
+        rows: u16,
+    },
     /// Commits these files as they are, and nothing else.
     Commit {
         path: String,
@@ -158,6 +169,7 @@ pub enum Reply {
     Changes(Vec<Change>),
     Devices(Vec<Device>),
     Remote(Option<Remote>),
+    Setup(Option<Setup>),
     Text(String),
     Error(String),
 }
@@ -240,6 +252,12 @@ pub struct SessionInfo {
     /// Its conversation can be gone on with after it has ended.
     #[serde(default)]
     pub can_continue: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    pub text: String,
+    pub approved: bool,
 }
 
 pub fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
