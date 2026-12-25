@@ -1,5 +1,6 @@
 //! The desktop app: projects and sessions on the left, the chosen session on the right.
 
+mod changes;
 mod colors;
 mod field;
 mod keys;
@@ -17,6 +18,7 @@ use gpui::{
 use rustro_core::proto::{Project, Reply, Request, SessionInfo, State, Status, Worktree};
 use rustro_core::{Result, lock};
 
+use changes::Changes;
 use field::{Done, Field};
 use link::Link;
 use terminal::TerminalView;
@@ -24,6 +26,8 @@ use terminal::TerminalView;
 struct Root {
     link: Arc<Link>,
     terminal: Entity<TerminalView>,
+    changes: Entity<Changes>,
+    showing_changes: bool,
     /// The project that gets a new worktree, and the field for its name.
     naming: Option<(String, Entity<Field>, Subscription)>,
     /// The worktree whose agents to choose from are shown.
@@ -73,7 +77,8 @@ impl Root {
         let first = lock(&link.state).sessions.iter().rev().find(|s| s.status != Status::Ended).map(|s| s.id);
         terminal.update(cx, |t, _| t.session = first);
         terminal.focus_handle(cx).focus(window, cx);
-        Root { link, terminal, naming: None, choosing: None, problem: None }
+        let changes = cx.new(|_| Changes::new(link.clone()));
+        Root { changes, showing_changes: false, link, terminal, naming: None, choosing: None, problem: None }
     }
 
     fn choose(&mut self, session: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,6 +266,12 @@ impl Root {
                 Some(code) => format!("bitti, kod {code}"),
                 None => status_text(s.status).into(),
             }))
+            .child(Self::button("changes", "değişiklikler").when(self.showing_changes, |b| b.bg(rgb(colors::RAISED))).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.showing_changes = !this.showing_changes;
+                    cx.notify();
+                },
+            )))
             .child(Self::button("copy", "ekranı kopyala").on_click(cx.listener(|this, _, _, cx| this.terminal.read(cx).copy_screen(cx))))
             .child(Self::button("stop", if ended { "kaldır" } else { "durdur" }).on_click(cx.listener(move |this, _, window, cx| {
                 if ended {
@@ -277,6 +288,10 @@ impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = lock(&self.link.state).clone();
         let chosen = self.terminal.read(cx).session.and_then(|id| state.sessions.iter().find(|s| s.id == id));
+        // Only looked at while it is on the screen.
+        let watched = chosen.filter(|_| self.showing_changes).map(|s| s.cwd.clone());
+        let shows_changes = watched.is_some();
+        self.changes.update(cx, |c, cx| c.show(watched, cx));
         let problem = if self.link.lost.load(Ordering::Acquire) {
             Some("Sunucuyla bağlantı koptu. Uygulamayı yeniden aç.".into())
         } else {
@@ -351,6 +366,9 @@ impl Render for Root {
                             .child("Soldan bir oturum seç ya da yeni bir ajan başlat.")
                     }),
             )
+            .when(shows_changes, |d| {
+                d.child(div().flex_none().w(px(440.)).h_full().border_l_1().border_color(rgb(colors::LINE)).child(self.changes.clone()))
+            })
     }
 }
 

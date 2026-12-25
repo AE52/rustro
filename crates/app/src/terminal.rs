@@ -20,7 +20,7 @@ use crate::{colors, keys};
 
 const FONT_SIZE: Pixels = px(13.);
 const LINE_HEIGHT: Pixels = px(18.);
-const FAMILY: &str = if cfg!(target_os = "macos") {
+pub const FAMILY: &str = if cfg!(target_os = "macos") {
     "Menlo"
 } else if cfg!(windows) {
     "Consolas"
