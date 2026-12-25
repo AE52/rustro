@@ -1,5 +1,6 @@
 //! `rustro`: the server, and commands for scripts and agents.
 
+use std::io::Read;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use rustro_core::client::{Client, Incoming};
 use rustro_core::proto::{Event, Remote, Reply, Request, Status};
 use rustro_core::server::{self, Access, Hub};
-use rustro_core::{Result, err, paths};
+use rustro_core::{Result, agents, err, paths};
 
 const HELP: &str = "\
 rustro server                               run the server (the app starts it by itself)
@@ -55,6 +56,11 @@ fn run(args: &[&str], json: bool) -> Result<()> {
     let ask = |request| connect().and_then(|(c, _)| c.call(request));
     let reply = match args {
         ["server"] => return serve(),
+        ["hook"] => {
+            // An agent must never be held up or disturbed by this.
+            let _ = report();
+            return Ok(());
+        }
         ["list"] => ask(Request::Watch)?,
         ["project", "add", path] => {
             let path = std::path::absolute(path)?.to_string_lossy().into_owned();
@@ -165,12 +171,24 @@ fn wait(id: u32, time: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Passes on what an agent says about itself. It starts this and writes the event to our input.
+fn report() -> Result<()> {
+    let session = std::env::var("RUSTRO_SESSION").or_else(|_| err("not in a session"))?;
+    let mut event = vec![];
+    std::io::stdin().take(16 << 20).read_to_end(&mut event)?;
+    if let Some(status) = agents::status_of_event(&serde_json::from_slice(&event)?) {
+        connect()?.0.call(Request::Report { session: number(&session)?, status })?;
+    }
+    Ok(())
+}
+
 fn serve() -> Result<()> {
     let home = paths::home();
     let (tell, stopped) = channel();
     let hub = Hub::new(&home, move || {
         let _ = tell.send(());
     })?;
+    let hub = hub.with_hook(std::env::current_exe()?);
     let _lock = server::listen(hub.clone(), &home)?;
     // The owner must still get in when the port is taken.
     if let Err(e) = hub.use_remote(rustro_remote::switch(&hub)) {

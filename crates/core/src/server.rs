@@ -45,6 +45,7 @@ fn needs(request: &Request) -> Access {
         | Request::RemoveProject { .. }
         | Request::NewCode { .. }
         | Request::Devices
+        | Request::Report { .. }
         | Request::GetRemote
         | Request::SetRemote { .. }
         | Request::RemoveDevice { .. }
@@ -60,6 +61,7 @@ pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
 pub struct Hub {
     pub devices: Arc<Devices>,
     remote_file: PathBuf,
+    hook: Option<PathBuf>,
     remote: OnceLock<Switch>,
     store: Mutex<Store>,
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
@@ -77,6 +79,7 @@ impl Hub {
             devices: Arc::new(Devices::open(home)?),
             remote_file: home.join("remote.json"),
             remote: OnceLock::new(),
+            hook: None,
             store: Mutex::new(Store::open(home)?),
             sessions: Default::default(),
             watchers: Default::default(),
@@ -90,6 +93,13 @@ impl Hub {
     pub fn with_worktrees(self: Arc<Self>, dir: PathBuf) -> Arc<Self> {
         let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
         hub.worktrees = dir;
+        Arc::new(hub)
+    }
+
+    /// The program that agents start to say what they do: `rustro`, with `hook` as its argument.
+    pub fn with_hook(self: Arc<Self>, program: PathBuf) -> Arc<Self> {
+        let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
+        hub.hook = Some(program);
         Arc::new(hub)
     }
 
@@ -117,7 +127,10 @@ impl Hub {
         let cwd = self.known(cwd)?;
         let argv = match agent {
             agents::SHELL if prompt.is_none() => None,
-            _ => Some(agents::command(agent, prompt).map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?),
+            _ => Some(
+                agents::command(agent, prompt, self.hook.as_deref())
+                    .map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?,
+            ),
         };
         // Held until the session is in the list: a program that ends at once must be found there.
         let mut sessions = lock(&self.sessions);
@@ -217,6 +230,10 @@ impl Hub {
             }
             Request::Stop { session } => {
                 self.session(session)?.stop();
+                Reply::Done
+            }
+            Request::Report { session, status } => {
+                self.session(session)?.report(status);
                 Reply::Done
             }
             Request::Close { session } => {
