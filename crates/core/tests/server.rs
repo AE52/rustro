@@ -1,0 +1,247 @@
+#![cfg(unix)]
+//! The server with real repositories, terminals and programs.
+
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use rustro_core::client::{Client, Incoming};
+use rustro_core::proto::*;
+use rustro_core::screen::{Screen, Size};
+use rustro_core::server::{Access, Hub};
+
+struct Setup {
+    dir: tempfile::TempDir,
+    hub: Arc<Hub>,
+    repo: String,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("a repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("file.txt"), "one\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "first"]);
+    let hub = Hub::new(&dir.path().join("home"), || {}).unwrap().with_worktrees(dir.path().join("trees"));
+    let repo = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    Setup { dir, hub, repo }
+}
+
+fn join(s: &Setup, access: Access) -> (Client, Receiver<Incoming>) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let hub = s.hub.clone();
+    std::thread::spawn(move || {
+        let to = theirs.try_clone().unwrap();
+        hub.connect(&theirs, to, access);
+        let _ = theirs.shutdown(std::net::Shutdown::Both);
+    });
+    Client::new(ours.try_clone().unwrap(), ours).unwrap()
+}
+
+fn shell(c: &Client, cwd: &str) -> u32 {
+    match c.call(Request::Start { cwd: cwd.into(), agent: "shell".into(), prompt: None, cols: 80, rows: 24 }).unwrap() {
+        Reply::Session(s) => s.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Follows a session until its screen shows the text.
+fn until(incoming: &Receiver<Incoming>, screen: &mut Screen, id: u32, text: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !screen.text().contains(text) {
+        match incoming.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Incoming::Output(of, data)) if of == id => drop(screen.feed(&data)),
+            Ok(Incoming::Screen(of, data)) if of == id => {
+                *screen = Screen::new(screen.size());
+                screen.feed(&data);
+            }
+            Ok(_) => {}
+            Err(e) => panic!("{e}: {text:?} did not come:\n{}", screen.text()),
+        }
+    }
+}
+
+fn until_ended(incoming: &Receiver<Incoming>, id: u32) -> SessionInfo {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        match incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the session ends") {
+            Incoming::Event(Event::Session(s)) if s.id == id && s.status == Status::Ended => return s,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn worktrees_are_made_looked_at_and_removed() {
+    let s = setup();
+    let (c, _in) = join(&s, Access::Owner);
+    let Reply::Project(p) = c.call(Request::AddProject { path: s.repo.clone() }).unwrap() else { panic!() };
+    assert_eq!((p.name.as_str(), p.worktrees.len(), p.worktrees[0].main), ("a repo", 1, true));
+    let new =
+        |name: &str, base: Option<&str>| c.call(Request::CreateWorktree { project: p.id.clone(), name: name.into(), base: base.map(Into::into) });
+    let Reply::Worktree(w) = new("Fix: ../the bug", None).unwrap() else { panic!() };
+    assert_eq!(w.branch.as_deref(), Some("Fix-.-the-bug"));
+    assert!(Path::new(&w.path).starts_with(s.dir.path().canonicalize().unwrap().join("trees")));
+    assert!(new("Fix: ../the bug", None).is_err(), "it is there already");
+    assert!(new("x", Some("--output=/tmp/x")).is_err() && new("..", None).is_err() && new("", None).is_err());
+
+    std::fs::write(Path::new(&w.path).join("file.txt"), "two\n").unwrap();
+    std::fs::write(Path::new(&w.path).join("yeni dosya ğ.txt"), "new\n").unwrap();
+    let Reply::Changes(changes) = c.call(Request::Changes { path: w.path.clone() }).unwrap() else { panic!() };
+    assert_eq!(changes, [Change { path: "file.txt".into(), state: " M".into() }, Change { path: "yeni dosya ğ.txt".into(), state: "??".into() }]);
+    let diff = |file: &str| c.call(Request::Diff { path: w.path.clone(), file: file.into() });
+    assert!(matches!(diff("file.txt").unwrap(), Reply::Text(t) if t.contains("-one\n+two")));
+    assert!(matches!(diff("yeni dosya ğ.txt").unwrap(), Reply::Text(t) if t.contains("+new")));
+    assert!(diff("/etc/passwd").is_err() && diff("../../home/projects.json").is_err());
+
+    let remove = |path: &str, force| c.call(Request::RemoveWorktree { project: p.id.clone(), path: path.into(), force });
+    assert!(remove(&w.path, false).is_err(), "there are changes");
+    assert!(remove(&s.repo, true).is_err() && Path::new(&s.repo).exists(), "the project's own folder stays");
+    assert!(remove(&s.dir.path().to_string_lossy(), true).is_err());
+    let id = shell(&c, &w.path);
+    assert!(remove(&w.path, true).is_err(), "a session runs there");
+    c.call(Request::Stop { session: id }).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while remove(&w.path, true).is_err() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!Path::new(&w.path).exists());
+}
+
+#[test]
+fn a_session_lives_on_without_clients_and_comes_back_whole() {
+    let s = setup();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    c.call(Request::Watch).unwrap();
+    let id = shell(&c, &s.repo);
+    let mut screen = Screen::new(Size::new(80, 24));
+    c.call(Request::Attach { session: id, cols: 80, rows: 24 }).unwrap();
+    c.typed(id, b"echo sum-$((40+2)) in $(basename \"$PWD\")\r").unwrap();
+    until(&incoming, &mut screen, id, "sum-42 in a repo");
+    c.typed(id, b"(sleep 0.5; echo later-$((1+1))) &\r").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop((c, incoming));
+    std::thread::sleep(Duration::from_millis(900));
+
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::Watch).unwrap();
+    let mut screen = Screen::new(Size::new(100, 30));
+    c.call(Request::Attach { session: id, cols: 100, rows: 30 }).unwrap();
+    until(&incoming, &mut screen, id, "later-2");
+    assert!(screen.text().contains("sum-42 in a repo"));
+    c.typed(id, b"stty size; exit 7\r").unwrap();
+    until(&incoming, &mut screen, id, "30 100");
+    assert_eq!(until_ended(&incoming, id).exit_code, Some(7));
+    c.call(Request::Close { session: id }).unwrap();
+    assert!(c.call(Request::Attach { session: id, cols: 80, rows: 24 }).is_err());
+}
+
+#[test]
+fn stopping_ends_what_ignores_it_too() {
+    let s = setup();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    c.call(Request::Watch).unwrap();
+    let id = shell(&c, &s.repo);
+    let mut screen = Screen::new(Size::new(80, 24));
+    c.call(Request::Attach { session: id, cols: 80, rows: 24 }).unwrap();
+    c.typed(id, b"exec sh -c 'trap \"\" HUP TERM; echo re''ady; while :; do sleep 0.2; done'\r").unwrap();
+    until(&incoming, &mut screen, id, "ready");
+    c.call(Request::Stop { session: id }).unwrap();
+    until_ended(&incoming, id);
+}
+
+#[test]
+fn each_level_may_only_do_its_part() {
+    let s = setup();
+    let (owner, incoming) = join(&s, Access::Owner);
+    owner.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    let id = shell(&owner, &s.repo);
+    let mut screen = Screen::new(Size::new(80, 24));
+    owner.call(Request::Attach { session: id, cols: 80, rows: 24 }).unwrap();
+
+    let (look, seen) = join(&s, Access::Look);
+    let start = || Request::Start { cwd: s.repo.clone(), agent: "shell".into(), prompt: None, cols: 80, rows: 24 };
+    assert!(matches!(look.call(Request::Watch).unwrap(), Reply::State(st) if st.sessions.len() == 1));
+    assert!(look.call(start()).is_err() && look.call(Request::Stop { session: id }).is_err() && look.call(Request::Shutdown).is_err());
+    assert!(look.call(Request::Resize { session: id, cols: 10, rows: 5 }).is_err());
+    look.call(Request::Attach { session: id, cols: 10, rows: 5 }).unwrap();
+    look.typed(id, b"echo from-look\r").unwrap();
+    look.call(Request::Watch).unwrap();
+
+    let (talk, _in) = join(&s, Access::Talk);
+    assert!(talk.call(start()).is_err());
+    talk.typed(id, b"echo from-talk; stty size\r").unwrap();
+    until(&incoming, &mut screen, id, "24 80");
+    assert!(!screen.text().contains("from-look"));
+    let mut other = Screen::new(Size::new(80, 24));
+    until(&seen, &mut other, id, "24 80");
+
+    let (full, _in) = join(&s, Access::Full);
+    assert!(matches!(full.call(start()).unwrap(), Reply::Session(_)));
+    assert!(full.call(Request::AddProject { path: "/".into() }).is_err());
+    assert!(full.call(Request::Start { cwd: "/".into(), agent: "shell".into(), prompt: None, cols: 80, rows: 24 }).is_err(), "not in a project");
+    s.hub.stop_all();
+}
+
+#[test]
+fn much_output_does_not_wait_for_a_client_that_does_not_read() {
+    let s = setup();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    let id = shell(&c, &s.repo);
+    let mut screen = Screen::new(Size::new(80, 24));
+    c.call(Request::Attach { session: id, cols: 80, rows: 24 }).unwrap();
+
+    // Attaches by hand and then never reads.
+    let (mut stuck, theirs) = UnixStream::pair().unwrap();
+    let hub = s.hub.clone();
+    std::thread::spawn(move || hub.connect(&theirs.try_clone().unwrap(), theirs, Access::Look));
+    write_frame(&mut stuck, &json_frame(&Call { id: 1, request: Request::Attach { session: id, cols: 80, rows: 24 } })).unwrap();
+
+    c.typed(id, b"yes 0123456789012345678901234567890123456789 | head -n 400000; echo al''l\r").unwrap();
+    until(&incoming, &mut screen, id, "\nall");
+    // It reads at last: what it gets ends with the screen as it is.
+    stuck.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut late = Screen::new(Size::new(80, 24));
+    let mut bytes = 0;
+    while !late.text().contains("\nall") {
+        let (kind, body) = read_frame(&mut stuck, MAX_FRAME).unwrap().unwrap();
+        bytes += body.len();
+        if matches!(kind, DATA | SCREEN) {
+            late.feed(split_session(&body).unwrap().1);
+        }
+    }
+    assert!(bytes < 8 << 20, "{bytes} bytes were kept for it");
+    s.hub.stop_all();
+}
+
+#[test]
+fn a_client_that_sends_nonsense_is_let_go() {
+    let s = setup();
+    for bad in [frame(JSON, &[b"{}"]), frame(b'?', &[b"x"]), vec![0xff; 5]] {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let hub = s.hub.clone();
+        let done = std::thread::spawn(move || hub.connect(&theirs.try_clone().unwrap(), theirs, Access::Look));
+        write_frame(&mut ours, &bad).unwrap();
+        done.join().unwrap();
+    }
+}

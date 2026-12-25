@@ -1,0 +1,219 @@
+//! The protocol. A frame is a length (u32, big endian), a kind (one byte) and a body. Requests, replies and events are
+//! JSON; what a terminal prints and what is typed into it are bytes after the number of the session.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// Changes when an older client could no longer talk to the server.
+pub const VERSION: u32 = 1;
+pub const MAX_FRAME: usize = 32 << 20;
+/// The most that one client may send in a frame: nothing it has to say is longer.
+pub const MAX_CLIENT_FRAME: usize = 1 << 20;
+
+pub const JSON: u8 = b'j';
+/// Server: more output of a session. Client: typed bytes.
+pub const DATA: u8 = b'd';
+/// Server: all of a session's screen. What the client had of it is to be thrown away.
+pub const SCREEN: u8 = b's';
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Hello {
+        version: u32,
+    },
+    /// Everything there is; from then on the client gets events.
+    Watch,
+    AddProject {
+        path: String,
+    },
+    RemoveProject {
+        project: String,
+    },
+    CreateWorktree {
+        project: String,
+        name: String,
+        #[serde(default)]
+        base: Option<String>,
+    },
+    RemoveWorktree {
+        project: String,
+        path: String,
+        #[serde(default)]
+        force: bool,
+    },
+    Changes {
+        path: String,
+    },
+    Diff {
+        path: String,
+        file: String,
+    },
+    Start {
+        cwd: String,
+        agent: String,
+        #[serde(default)]
+        prompt: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    Attach {
+        session: u32,
+        cols: u16,
+        rows: u16,
+    },
+    Detach {
+        session: u32,
+    },
+    Resize {
+        session: u32,
+        cols: u16,
+        rows: u16,
+    },
+    Rename {
+        session: u32,
+        name: String,
+    },
+    Stop {
+        session: u32,
+    },
+    /// Forgets a session that has ended.
+    Close {
+        session: u32,
+    },
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Done,
+    Hello { version: u32, build: String },
+    State(State),
+    Project(Project),
+    Worktree(Worktree),
+    Session(SessionInfo),
+    Changes(Vec<Change>),
+    Text(String),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    Session(SessionInfo),
+    SessionClosed(u32),
+    Projects(Vec<Project>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FromServer {
+    Reply { id: u64, reply: Reply },
+    Event { event: Event },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct State {
+    pub projects: Vec<Project>,
+    pub sessions: Vec<SessionInfo>,
+    pub agents: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub worktrees: Vec<Worktree>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    /// The project's own folder, which cannot be removed.
+    pub main: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    /// The two letters of `git status`.
+    pub state: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Working,
+    /// It asks for something.
+    Waiting,
+    Idle,
+    Ended,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u32,
+    pub agent: String,
+    pub cwd: String,
+    pub name: String,
+    pub title: String,
+    pub status: Status,
+    pub created: u64,
+    pub exit_code: Option<u32>,
+}
+
+pub fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = Vec::with_capacity(5 + len);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.push(kind);
+    parts.iter().for_each(|p| out.extend_from_slice(p));
+    out
+}
+
+pub fn json_frame(value: &impl Serialize) -> Vec<u8> {
+    frame(JSON, &[&serde_json::to_vec(value).expect("the protocol's types are JSON")])
+}
+
+pub fn session_frame(kind: u8, session: u32, data: &[u8]) -> Vec<u8> {
+    frame(kind, &[&session.to_be_bytes(), data])
+}
+
+/// The number of the session and the bytes for it.
+pub fn split_session(body: &[u8]) -> Option<(u32, &[u8])> {
+    let (id, data) = body.split_first_chunk::<4>()?;
+    Some((u32::from_be_bytes(*id), data))
+}
+
+/// None at the end of the stream, if it ends between two frames.
+pub fn read_frame(from: &mut impl Read, max: usize) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut head = [0; 5];
+    if from.read(&mut head[..1])? == 0 {
+        return Ok(None);
+    }
+    from.read_exact(&mut head[1..])?;
+    let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    if len > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a frame of {len} bytes is too long")));
+    }
+    let mut body = vec![0; len];
+    from.read_exact(&mut body)?;
+    Ok(Some((head[4], body)))
+}
+
+pub fn write_frame(to: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    to.write_all(frame)?;
+    to.flush()
+}

@@ -1,0 +1,10 @@
+[package]
+name = "rustro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rustro-core = { path = "../core" }
+serde_json = "1"
