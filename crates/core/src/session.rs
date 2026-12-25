@@ -8,7 +8,7 @@ use std::time::Duration;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::outbox::Outbox;
-use crate::proto::{SCREEN, SessionInfo, Status, session_frame};
+use crate::proto::{SessionInfo, Status, screen_frame};
 use crate::screen::{Screen, Size};
 use crate::{Error, Result, agents, err, lock, now};
 
@@ -18,6 +18,13 @@ pub type OnChange = Arc<dyn Fn(&SessionInfo) + Send + Sync>;
 struct View {
     screen: Screen,
     clients: Vec<Weak<Outbox>>,
+}
+
+impl View {
+    fn frame(&self, id: u32) -> Vec<u8> {
+        let size = self.screen.size();
+        screen_frame(id, size.cols, size.rows, &self.screen.snapshot())
+    }
 }
 
 pub struct Session {
@@ -190,13 +197,13 @@ impl Session {
         let mut v = lock(&self.view);
         v.clients.retain(|c| c.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, client)));
         v.clients.push(Arc::downgrade(client));
-        client.screen(self.info().id, session_frame(SCREEN, self.info().id, &v.screen.snapshot()));
+        client.screen(self.info().id, v.frame(self.info().id));
     }
 
     /// Sends the whole screen again to a client that was behind.
     pub fn resend(&self, client: &Arc<Outbox>) {
         let v = lock(&self.view);
-        client.screen(self.info().id, session_frame(SCREEN, self.info().id, &v.screen.snapshot()));
+        client.screen(self.info().id, v.frame(self.info().id));
     }
 
     pub fn detach(&self, client: &Arc<Outbox>) {
@@ -215,6 +222,10 @@ impl Session {
         if v.screen.size() != size {
             v.screen.resize(size);
             let _ = lock(&self.master).resize(pty_size(size));
+            // The others would go on drawing with the size it had.
+            let id = lock(&self.info).id;
+            let frame = v.frame(id);
+            v.clients.iter().filter_map(Weak::upgrade).for_each(|c| c.screen(id, frame.clone()));
         }
     }
 

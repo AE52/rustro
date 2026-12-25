@@ -72,6 +72,12 @@ pub fn start(hub: Arc<Hub>, remote: &Remote) -> Result<Running> {
     let address = listener.local_addr()?;
     let hosts = ["localhost", "127.0.0.1"].into_iter().map(String::from).chain(remote.hosts.iter().map(|h| h.to_lowercase())).collect();
     let app = Router::new()
+        .route("/", get(|| async { file("text/html; charset=utf-8", include_str!("../panel/index.html")) }))
+        .route("/panel.js", get(|| async { file(SCRIPT, include_str!("../panel/panel.js")) }))
+        .route("/panel.css", get(|| async { file(STYLE, include_str!("../panel/panel.css")) }))
+        .route("/xterm.js", get(|| async { file(SCRIPT, include_str!("../panel/vendor/xterm.js")) }))
+        .route("/fit.js", get(|| async { file(SCRIPT, include_str!("../panel/vendor/addon-fit.js")) }))
+        .route("/xterm.css", get(|| async { file(STYLE, include_str!("../panel/vendor/xterm.css")) }))
         .route("/pair", post(pair))
         .route("/me", get(me))
         .route("/ws", get(ws))
@@ -89,6 +95,24 @@ pub fn start(hub: Arc<Hub>, remote: &Remote) -> Result<Running> {
         runtime.shutdown_background();
     })?;
     Ok(Running { address, stop: Some(stop), thread: Some(thread) })
+}
+
+const SCRIPT: &str = "text/javascript; charset=utf-8";
+const STYLE: &str = "text/css; charset=utf-8";
+/// Everything comes from here. The terminal writes style sheets of its own; scripts only come as files.
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// The files hold nothing secret, so they are given to anybody who gets here.
+fn file(kind: &'static str, text: &'static str) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CONTENT_SECURITY_POLICY, POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    (headers, text).into_response()
 }
 
 fn refuse(status: StatusCode, text: &str) -> Response {
