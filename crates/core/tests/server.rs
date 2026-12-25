@@ -325,3 +325,45 @@ fn sessions_are_listed_again_after_a_restart() {
     assert!(!s.dir.path().join(format!("home/sessions/{kept}.json")).exists());
     s.hub.stop_all();
 }
+
+#[test]
+fn chosen_files_are_committed_and_pushed() {
+    let s = setup();
+    let (c, _in) = join(&s, Access::Owner);
+    let Reply::Project(p) = c.call(Request::AddProject { path: s.repo.clone() }).unwrap() else { panic!() };
+    let Reply::Worktree(w) = c.call(Request::CreateWorktree { project: p.id, name: "work".into(), base: None }).unwrap() else { panic!() };
+    let dir = Path::new(&w.path);
+    let out = |args: &[&str]| String::from_utf8(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).unwrap();
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "user.email", "t@example.com"]);
+    let commit = |files: &[&str], message: &str| {
+        c.call(Request::Commit { path: w.path.clone(), files: files.iter().map(|f| f.to_string()).collect(), message: message.into() })
+    };
+    std::fs::write(dir.join("file.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("*"), "star\n").unwrap();
+    std::fs::write(dir.join("other"), "other\n").unwrap();
+    git(dir, &["add", "other"]);
+    assert!(commit(&["*"], " ").is_err() && commit(&[], "x").is_err() && commit(&["nothing"], "x").is_err());
+    commit(&["*"], "--amend").unwrap();
+    assert_eq!(out(&["show", "--format=%s", "--name-only"]), "--amend\n\n*\n", "only the file with this name");
+    assert!(out(&["status", "--porcelain"]).contains("A  other"), "what was staged stays so");
+    commit(&["other"], "two").unwrap();
+    git(dir, &["mv", "other", "moved"]);
+    std::fs::remove_file(dir.join("*")).unwrap();
+    commit(&["moved", "*"], "three").unwrap();
+    assert_eq!(out(&["ls-files"]), "file.txt\nmoved\n");
+    assert_eq!(out(&["status", "--porcelain"]), " M file.txt\n");
+
+    let push = || c.call(Request::Push { path: w.path.clone() });
+    assert!(push().is_err(), "there is nowhere to send it");
+    let far = s.dir.path().join("far.git");
+    git(s.dir.path(), &["init", "-q", "--bare", "far.git"]);
+    git(dir, &["remote", "add", "origin", &far.to_string_lossy()]);
+    push().unwrap();
+    assert_eq!(out(&["rev-parse", "@{upstream}"]), out(&["rev-parse", "HEAD"]));
+    git(dir, &["commit", "-q", "--amend", "-m", "other"]);
+    assert!(push().is_err(), "nothing is overwritten");
+    let (talk, _in) = join(&s, Access::Talk);
+    assert!(talk.call(Request::Push { path: w.path.clone() }).is_err());
+    assert!(c.call(Request::Commit { path: "/".into(), files: vec!["x".into()], message: "x".into() }).is_err());
+}

@@ -45,6 +45,9 @@ fn needs(request: &Request) -> Access {
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
         Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
+        | Request::Commit { .. }
+        | Request::Push { .. }
+        | Request::PullRequest { .. }
         | Request::Start { .. }
         | Request::Continue { .. }
         | Request::Stop { .. }
@@ -310,6 +313,15 @@ impl Hub {
             }
             Request::Changes { path } => Reply::Changes(worktree::changes(&self.known(&path)?)?),
             Request::Diff { path, file } => Reply::Text(worktree::diff(&self.known(&path)?, &file)?),
+            Request::Commit { path, files, message } => {
+                worktree::commit(&self.known(&path)?, &files, &message)?;
+                Reply::Done
+            }
+            Request::Push { path } => {
+                worktree::push(&self.known(&path)?)?;
+                Reply::Done
+            }
+            Request::PullRequest { path, title, body } => Reply::Text(worktree::pull_request(&self.known(&path)?, &title, &body)?),
             Request::Start { cwd, agent, prompt, cols, rows } => self.start(&cwd, &agent, prompt.as_deref(), Size::new(cols, rows))?,
             Request::Continue { session, cols, rows } => self.go_on(session, Size::new(cols, rows))?,
             Request::Attach { session, cols, rows } => {
