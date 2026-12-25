@@ -35,6 +35,8 @@ struct Root {
     /// The worktree whose agents to choose from are shown.
     choosing: Option<String>,
     problem: Option<SharedString>,
+    /// A worktree, and what its repository wants to run in it. Waits for the user.
+    setup: Option<(String, String)>,
     /// What each session was doing when it was looked at last.
     known: HashMap<u32, Status>,
     window_active: bool,
@@ -147,6 +149,7 @@ impl Root {
             naming: None,
             choosing: None,
             problem: None,
+            setup: None,
         }
     }
 
@@ -200,6 +203,74 @@ impl Root {
         );
     }
 
+    /// Shows what the repository wants to run in a worktree. `asked`: also when it was approved before.
+    fn look_for_setup(&mut self, path: String, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(
+            Request::Setup { path: path.clone() },
+            move |this, reply, _, _| match reply {
+                Reply::Setup(Some(s)) if asked || !s.approved => this.setup = Some((path, s.text)),
+                Reply::Setup(None) if asked => this.problem = Some("Bu depoda .rustro/setup dosyası yok.".into()),
+                _ => {}
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn setup_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, text) = self.setup.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_2()
+                .p_3()
+                .bg(rgb(colors::SIDE))
+                .border_b_1()
+                .border_color(rgb(colors::LINE))
+                .child("Bu depo yeni işlerde şunları çalıştırmak istiyor. Dosya değişmediği sürece bir daha sorulmaz.")
+                .child(
+                    div()
+                        .id("setup text")
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(colors::BACK))
+                        .font_family(terminal::FAMILY)
+                        .text_xs()
+                        // An empty line keeps its height.
+                        .children(text.lines().map(|l| div().min_h(px(16.)).child(l.replace('\t', "    ")))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(Self::button("run setup", "onayla ve çalıştır").bg(rgb(colors::RAISED)).text_color(rgb(colors::ACCENT)).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let Some((path, text)) = this.setup.take() else { return };
+                                this.ask(
+                                    Request::RunSetup { path, text, cols: 120, rows: 40 },
+                                    |this, reply, window, cx| {
+                                        if let Reply::Session(s) = reply {
+                                            this.choose(Some(s.id), window, cx);
+                                        }
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(Self::button("skip setup", "çalıştırma").on_click(cx.listener(|this, _, _, cx| {
+                            this.setup = None;
+                            cx.notify();
+                        }))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Projeyi ekle".into()) });
         cx.spawn_in(window, async move |this, cx| {
@@ -221,9 +292,10 @@ impl Root {
                     let request = Request::CreateWorktree { project: id.clone(), name: name.clone(), base: None };
                     this.ask(
                         request,
-                        |this, reply, _, _| {
+                        |this, reply, window, cx| {
                             if let Reply::Worktree(w) = reply {
-                                this.choosing = Some(w.path);
+                                this.choosing = Some(w.path.clone());
+                                this.look_for_setup(w.path, false, window, cx);
                             }
                         },
                         window,
@@ -295,12 +367,24 @@ impl Root {
                 ))),
         );
         if open {
-            out = out.child(div().flex().flex_wrap().gap_1().ml_4().children(state.agents.iter().map(|agent| {
-                let (cwd, name) = (w.path.clone(), agent.clone());
-                Self::button(format!("start {agent} {}", w.path), agent.clone())
-                    .bg(rgb(colors::RAISED))
-                    .on_click(cx.listener(move |this, _, window, cx| this.start(cwd.clone(), name.clone(), window, cx)))
-            })));
+            out = out.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .ml_4()
+                    .children(state.agents.iter().map(|agent| {
+                        let (cwd, name) = (w.path.clone(), agent.clone());
+                        Self::button(format!("start {agent} {}", w.path), agent.clone())
+                            .bg(rgb(colors::RAISED))
+                            .on_click(cx.listener(move |this, _, window, cx| this.start(cwd.clone(), name.clone(), window, cx)))
+                    }))
+                    .child({
+                        let path = w.path.clone();
+                        Self::button(format!("setup {path}"), "kurulum")
+                            .on_click(cx.listener(move |this, _, window, cx| this.look_for_setup(path.clone(), true, window, cx)))
+                    }),
+            );
         }
         out.children(state.sessions.iter().filter(|s| s.cwd == w.path).map(|s| self.session_row(s, chosen == Some(s.id), cx))).into_any_element()
     }
@@ -441,6 +525,7 @@ impl Render for Root {
                             }),
                         )
                     }))
+                    .children(self.setup_panel(cx))
                     .child(if chosen.is_some() {
                         div().flex_1().min_h_0().child(self.terminal.clone())
                     } else {
