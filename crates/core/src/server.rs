@@ -5,17 +5,21 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use serde::{Deserialize, Serialize};
+
+use crate::devices::Devices;
 use crate::outbox::{Next, Outbox};
-use crate::proto::{self, Call, Event, FromServer, Reply, Request, State, Status};
+use crate::proto::{self, Call, Event, FromServer, Remote, Reply, Request, State, Status};
 use crate::screen::Size;
 use crate::session::Session;
 use crate::store::Store;
 use crate::{Result, agents, err, lock, paths, worktree};
 
 /// What a client may do; each level includes the ones before it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "snake_case")]
 pub enum Access {
     /// See what there is.
     Look,
@@ -30,20 +34,39 @@ pub enum Access {
 /// Every request is listed, so a new one cannot be forgotten here.
 fn needs(request: &Request) -> Access {
     match request {
-        Request::Hello { .. } | Request::Watch | Request::Changes { .. } | Request::Diff { .. } | Request::Attach { .. } | Request::Detach { .. } => {
-            Access::Look
-        }
+        Request::Read { .. }
+        | Request::Hello { .. }
+        | Request::Watch
+        | Request::Changes { .. }
+        | Request::Diff { .. }
+        | Request::Attach { .. }
+        | Request::Detach { .. } => Access::Look,
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
         Request::CreateWorktree { .. } | Request::RemoveWorktree { .. } | Request::Start { .. } | Request::Stop { .. } | Request::Close { .. } => {
             Access::Full
         }
-        Request::AddProject { .. } | Request::RemoveProject { .. } | Request::Shutdown => Access::Owner,
+        Request::AddProject { .. }
+        | Request::RemoveProject { .. }
+        | Request::NewCode { .. }
+        | Request::Devices
+        | Request::Report { .. }
+        | Request::GetRemote
+        | Request::SetRemote { .. }
+        | Request::RemoveDevice { .. }
+        | Request::Shutdown => Access::Owner,
     }
 }
 
 const MAX_SESSIONS: usize = 200;
 
+/// Opens or closes the way in from elsewhere.
+pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
+
 pub struct Hub {
+    pub devices: Arc<Devices>,
+    remote_file: PathBuf,
+    hook: Option<PathBuf>,
+    remote: OnceLock<Switch>,
     store: Mutex<Store>,
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
     watchers: Mutex<Vec<Weak<Outbox>>>,
@@ -57,6 +80,10 @@ impl Hub {
         paths::private_dir(home)?;
         let worktrees = if std::env::var_os("RUSTRO_HOME").is_some() { home.join("worktrees") } else { paths::user_home().join("rustro") };
         Ok(Arc::new(Hub {
+            devices: Arc::new(Devices::open(home)?),
+            remote_file: home.join("remote.json"),
+            remote: OnceLock::new(),
+            hook: None,
             store: Mutex::new(Store::open(home)?),
             sessions: Default::default(),
             watchers: Default::default(),
@@ -70,6 +97,13 @@ impl Hub {
     pub fn with_worktrees(self: Arc<Self>, dir: PathBuf) -> Arc<Self> {
         let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
         hub.worktrees = dir;
+        Arc::new(hub)
+    }
+
+    /// The program that agents start to say what they do: `rustro`, with `hook` as its argument.
+    pub fn with_hook(self: Arc<Self>, program: PathBuf) -> Arc<Self> {
+        let mut hub = Arc::into_inner(self).expect("nobody uses the hub yet");
+        hub.hook = Some(program);
         Arc::new(hub)
     }
 
@@ -97,7 +131,10 @@ impl Hub {
         let cwd = self.known(cwd)?;
         let argv = match agent {
             agents::SHELL if prompt.is_none() => None,
-            _ => Some(agents::command(agent, prompt).map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?),
+            _ => Some(
+                agents::command(agent, prompt, self.hook.as_deref())
+                    .map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?,
+            ),
         };
         // Held until the session is in the list: a program that ends at once must be found there.
         let mut sessions = lock(&self.sessions);
@@ -119,6 +156,9 @@ impl Hub {
             }),
         )?;
         sessions.insert(id, session.clone());
+        if self.hook.is_some() && agent == "claude" {
+            session.expect_report();
+        }
         drop(sessions);
         let info = session.info();
         self.tell(Event::Session(info.clone()));
@@ -199,6 +239,11 @@ impl Hub {
                 self.session(session)?.stop();
                 Reply::Done
             }
+            Request::Read { session } => Reply::Text(self.session(session)?.text()),
+            Request::Report { session, status } => {
+                self.session(session)?.report(status);
+                Reply::Done
+            }
             Request::Close { session } => {
                 if self.session(session)?.info().status != Status::Ended {
                     return err("the session still runs");
@@ -207,12 +252,44 @@ impl Hub {
                 self.tell(Event::SessionClosed(session));
                 Reply::Done
             }
+            Request::NewCode { access } => Reply::Text(self.devices.new_code(access)?),
+            Request::Devices => Reply::Devices(self.devices.list()),
+            Request::GetRemote => Reply::Remote(self.saved_remote()?),
+            Request::SetRemote { remote } => {
+                self.set_remote(remote.as_ref())?;
+                Reply::Done
+            }
+            Request::RemoveDevice { device } => {
+                self.devices.remove(device)?;
+                Reply::Done
+            }
             Request::Shutdown => {
                 self.stop_all();
                 (self.on_shutdown)();
                 Reply::Done
             }
         })
+    }
+
+    fn saved_remote(&self) -> Result<Option<Remote>> {
+        match std::fs::read(&self.remote_file) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn set_remote(&self, remote: Option<&Remote>) -> Result<()> {
+        let Some(switch) = self.remote.get() else { return err("this server takes no connections from elsewhere") };
+        switch(remote)?;
+        Ok(paths::write_private(&self.remote_file, &serde_json::to_vec_pretty(&remote)?)?)
+    }
+
+    /// Opens the way in as it was when the server ran last. At first there is none.
+    pub fn use_remote(&self, switch: Switch) -> Result<()> {
+        let saved = self.saved_remote()?;
+        let switch = self.remote.get_or_init(|| switch);
+        if saved.is_some() { switch(saved.as_ref()) } else { Ok(()) }
     }
 
     pub fn stop_all(&self) {

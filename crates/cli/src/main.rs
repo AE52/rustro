@@ -1,13 +1,14 @@
 //! `rustro`: the server, and commands for scripts and agents.
 
+use std::io::Read;
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use rustro_core::client::{Client, Incoming};
-use rustro_core::proto::{Event, Reply, Request, Status};
-use rustro_core::server::{self, Hub};
-use rustro_core::{Result, err, paths};
+use rustro_core::proto::{Event, Remote, Reply, Request, Status};
+use rustro_core::server::{self, Access, Hub};
+use rustro_core::{Result, agents, err, paths};
 
 const HELP: &str = "\
 rustro server                               run the server (the app starts it by itself)
@@ -19,8 +20,15 @@ rustro worktree remove <project> <folder> [--force]
 rustro start <folder> <agent> [message]     agent: claude, codex, gemini, opencode, aider, shell
 rustro send <session> <text>                types the text and Enter
 rustro wait <session> [seconds]             until it does not work any more
+rustro show <session>                       the text on its screen
 rustro stop <session>
 rustro changes <folder>
+rustro remote                               whether other devices can connect
+rustro remote on [port] [host ...]          lets them, through your tunnel or VPN; listens on this machine only
+rustro remote off
+rustro remote code [look|talk|full]         a code that lets one device in, once
+rustro remote devices
+rustro remote remove <device>
 rustro shutdown                             ends all sessions and the server
 
 Add --json for output that programs read.";
@@ -49,6 +57,11 @@ fn run(args: &[&str], json: bool) -> Result<()> {
     let ask = |request| connect().and_then(|(c, _)| c.call(request));
     let reply = match args {
         ["server"] => return serve(),
+        ["hook"] => {
+            // An agent must never be held up or disturbed by this.
+            let _ = report();
+            return Ok(());
+        }
         ["list"] => ask(Request::Watch)?,
         ["project", "add", path] => {
             let path = std::path::absolute(path)?.to_string_lossy().into_owned();
@@ -80,8 +93,29 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             let seconds = seconds.first().map_or(Ok(600), |s| s.parse().or_else(|_| err("the seconds are not a number")))?;
             return wait(number(session)?, Duration::from_secs(seconds));
         }
+        ["show", session] => ask(Request::Read { session: number(session)? })?,
         ["stop", session] => ask(Request::Stop { session: number(session)? })?,
         ["changes", path] => ask(Request::Changes { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
+        ["remote"] => ask(Request::GetRemote)?,
+        ["remote", "off"] => ask(Request::SetRemote { remote: None })?,
+        ["remote", "on", rest @ ..] => {
+            let port = rest.first().map_or(Ok(7420), |p| p.parse().or_else(|_| err(format!("{p} is not a port"))))?;
+            let hosts = rest.iter().skip(1).map(|h| h.to_string()).collect();
+            ask(Request::SetRemote { remote: Some(Remote { port, hosts }) })?
+        }
+        ["remote", "code", access @ ..] if access.len() < 2 => {
+            let access = match access.first().copied().unwrap_or("talk") {
+                "look" => Access::Look,
+                "talk" => Access::Talk,
+                "full" => Access::Full,
+                other => return err(format!("{other} is not look, talk or full")),
+            };
+            ask(Request::NewCode { access })?
+        }
+        ["remote", "devices"] => ask(Request::Devices)?,
+        ["remote", "remove", device] => {
+            ask(Request::RemoveDevice { device: device.parse().or_else(|_| err(format!("{device} is not the number of a device")))? })?
+        }
         ["shutdown"] => ask(Request::Shutdown)?,
         [] | ["help" | "--help" | "-h"] => {
             println!("{HELP}");
@@ -113,6 +147,9 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         Reply::Worktree(w) => println!("{}", w.path),
         Reply::Project(p) => println!("{}", p.id),
         Reply::Changes(all) => all.iter().for_each(|c| println!("{} {}", c.state, c.path)),
+        Reply::Remote(None) => println!("off"),
+        Reply::Remote(Some(r)) => println!("on: http://localhost:{} {}", r.port, r.hosts.join(" ")),
+        Reply::Devices(all) => all.iter().for_each(|d| println!("{}  {:?}  {}", d.id, d.access, d.name)),
         Reply::Text(text) => println!("{text}"),
         Reply::Done | Reply::Hello { .. } | Reply::Error(_) => {}
     }
@@ -136,13 +173,29 @@ fn wait(id: u32, time: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Passes on what an agent says about itself. It starts this and writes the event to our input.
+fn report() -> Result<()> {
+    let session = std::env::var("RUSTRO_SESSION").or_else(|_| err("not in a session"))?;
+    let mut event = vec![];
+    std::io::stdin().take(16 << 20).read_to_end(&mut event)?;
+    if let Some(status) = agents::status_of_event(&serde_json::from_slice(&event)?) {
+        connect()?.0.call(Request::Report { session: number(&session)?, status })?;
+    }
+    Ok(())
+}
+
 fn serve() -> Result<()> {
     let home = paths::home();
     let (tell, stopped) = channel();
     let hub = Hub::new(&home, move || {
         let _ = tell.send(());
     })?;
-    let _lock = server::listen(hub, &home)?;
+    let hub = hub.with_hook(std::env::current_exe()?);
+    let _lock = server::listen(hub.clone(), &home)?;
+    // The owner must still get in when the port is taken.
+    if let Err(e) = hub.use_remote(rustro_remote::switch(&hub)) {
+        eprintln!("rustro: other devices cannot connect: {e}");
+    }
     eprintln!("Rustro's server runs in {}", home.display());
     let _ = stopped.recv();
     // The reply to the client that asked is on its way.

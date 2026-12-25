@@ -125,6 +125,7 @@ impl TerminalView {
 
     fn send(&mut self, data: &[u8], cx: &mut Context<Self>) {
         let Some(id) = self.session else { return };
+        self.link.claim(id);
         if let Some(s) = self.link.screen(id) {
             lock(&s).scroll_to_end();
         }
@@ -244,7 +245,15 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(Self::scroll))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.clone().focus(window, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(id) = this.session {
+                        this.link.claim(id);
+                    }
+                    this.focus.clone().focus(window, cx)
+                }),
+            )
             .child(canvas(|_, _, _| (), move |bounds, (), window, cx| Self::paint(&view, bounds, window, cx)).size_full())
     }
 }

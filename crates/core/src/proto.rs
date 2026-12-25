@@ -5,6 +5,9 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::devices::Device;
+use crate::server::Access;
+
 /// Changes when an older client could no longer talk to the server.
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 32 << 20;
@@ -14,7 +17,8 @@ pub const MAX_CLIENT_FRAME: usize = 1 << 20;
 pub const JSON: u8 = b'j';
 /// Server: more output of a session. Client: typed bytes.
 pub const DATA: u8 = b'd';
-/// Server: all of a session's screen. What the client had of it is to be thrown away.
+/// Server: all of a session's screen, after its columns and rows (u16 each). What the client had of it is to be thrown
+/// away. It also comes when another client has changed the size.
 pub const SCREEN: u8 = b's';
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -78,9 +82,31 @@ pub enum Request {
     Stop {
         session: u32,
     },
+    /// The text on the screen of a session.
+    Read {
+        session: u32,
+    },
+    /// An agent says what it does.
+    Report {
+        session: u32,
+        status: Status,
+    },
     /// Forgets a session that has ended.
     Close {
         session: u32,
+    },
+    /// A code that lets one device in, once.
+    NewCode {
+        access: Access,
+    },
+    Devices,
+    /// None: no connections from elsewhere.
+    SetRemote {
+        remote: Option<Remote>,
+    },
+    GetRemote,
+    RemoveDevice {
+        device: u32,
     },
     Shutdown,
 }
@@ -102,6 +128,8 @@ pub enum Reply {
     Worktree(Worktree),
     Session(SessionInfo),
     Changes(Vec<Change>),
+    Devices(Vec<Device>),
+    Remote(Option<Remote>),
     Text(String),
     Error(String),
 }
@@ -143,6 +171,15 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// The project's own folder, which cannot be removed.
     pub main: bool,
+}
+
+/// Where connections from elsewhere come in. Always on this machine only: something else brings them here.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub port: u16,
+    /// The names that the tunnel or VPN gives this machine, besides localhost.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -195,6 +232,16 @@ pub fn session_frame(kind: u8, session: u32, data: &[u8]) -> Vec<u8> {
 pub fn split_session(body: &[u8]) -> Option<(u32, &[u8])> {
     let (id, data) = body.split_first_chunk::<4>()?;
     Some((u32::from_be_bytes(*id), data))
+}
+
+pub fn screen_frame(session: u32, cols: u16, rows: u16, data: &[u8]) -> Vec<u8> {
+    frame(SCREEN, &[&session.to_be_bytes(), &cols.to_be_bytes(), &rows.to_be_bytes(), data])
+}
+
+/// The columns, the rows and the output of a screen, after `split_session`.
+pub fn split_screen(body: &[u8]) -> Option<(u16, u16, &[u8])> {
+    let (size, data) = body.split_first_chunk::<4>()?;
+    Some((u16::from_be_bytes([size[0], size[1]]), u16::from_be_bytes([size[2], size[3]]), data))
 }
 
 /// None at the end of the stream, if it ends between two frames.

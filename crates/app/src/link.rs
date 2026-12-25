@@ -14,10 +14,16 @@ use rustro_core::proto::{Event, Reply, Request, State};
 use rustro_core::screen::{Screen, Size};
 use rustro_core::{Result, err, lock, paths};
 
+struct Shown {
+    screen: Arc<Mutex<Screen>>,
+    /// The size it has room for in this window.
+    room: Size,
+}
+
 pub struct Link {
     pub client: Client,
     pub state: Mutex<State>,
-    screens: Mutex<HashMap<u32, Arc<Mutex<Screen>>>>,
+    screens: Mutex<HashMap<u32, Shown>>,
     pub lost: AtomicBool,
     told: AtomicBool,
     wake: UnboundedSender<()>,
@@ -85,10 +91,11 @@ impl Link {
                     lock(&s).feed(&data);
                 }
             }
-            Incoming::Screen(id, data) => {
+            // Another client may have changed the size, so it comes along.
+            Incoming::Screen(id, size, data) => {
                 if let Some(s) = self.screen(id) {
                     let mut s = lock(&s);
-                    *s = Screen::new(s.size());
+                    *s = Screen::new(size);
                     s.feed(&data);
                 }
             }
@@ -114,29 +121,38 @@ impl Link {
     }
 
     pub fn screen(&self, id: u32) -> Option<Arc<Mutex<Screen>>> {
-        lock(&self.screens).get(&id).cloned()
+        lock(&self.screens).get(&id).map(|s| s.screen.clone())
     }
 
-    /// The size a terminal has in the window. The first time this also asks for its screen. Does not wait.
-    pub fn show(self: &Arc<Self>, id: u32, size: Size) {
-        let (cols, rows) = (size.cols, size.rows);
+    /// The room a terminal has in the window. The first time this also asks for its screen. Does not wait.
+    pub fn show(self: &Arc<Self>, id: u32, room: Size) {
         let request = {
             let mut screens = lock(&self.screens);
-            match screens.get(&id) {
+            match screens.get_mut(&id) {
+                Some(s) if s.room == room => return,
                 Some(s) => {
-                    let mut s = lock(s);
-                    if s.size() == size {
-                        return;
-                    }
-                    s.resize(size);
-                    Request::Resize { session: id, cols, rows }
+                    s.room = room;
+                    lock(&s.screen).resize(room);
+                    Request::Resize { session: id, cols: room.cols, rows: room.rows }
                 }
                 None => {
-                    screens.insert(id, Arc::new(Mutex::new(Screen::new(size))));
-                    Request::Attach { session: id, cols, rows }
+                    screens.insert(id, Shown { screen: Arc::new(Mutex::new(Screen::new(room))), room });
+                    Request::Attach { session: id, cols: room.cols, rows: room.rows }
                 }
             }
         };
+        self.send(request);
+    }
+
+    /// Takes the size back that another client, such as a phone, has given the terminal.
+    pub fn claim(self: &Arc<Self>, id: u32) {
+        let screens = lock(&self.screens);
+        let Some(room) = screens.get(&id).filter(|s| lock(&s.screen).size() != s.room).map(|s| s.room) else { return };
+        drop(screens);
+        self.send(Request::Resize { session: id, cols: room.cols, rows: room.rows });
+    }
+
+    fn send(self: &Arc<Self>, request: Request) {
         let me = self.clone();
         std::thread::spawn(move || me.client.call(request));
     }

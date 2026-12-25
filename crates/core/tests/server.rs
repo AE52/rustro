@@ -67,8 +67,8 @@ fn until(incoming: &Receiver<Incoming>, screen: &mut Screen, id: u32, text: &str
     while !screen.text().contains(text) {
         match incoming.recv_timeout(end.saturating_duration_since(Instant::now())) {
             Ok(Incoming::Output(of, data)) if of == id => drop(screen.feed(&data)),
-            Ok(Incoming::Screen(of, data)) if of == id => {
-                *screen = Screen::new(screen.size());
+            Ok(Incoming::Screen(of, size, data)) if of == id => {
+                *screen = Screen::new(size);
                 screen.feed(&data);
             }
             Ok(_) => {}
@@ -192,6 +192,7 @@ fn each_level_may_only_do_its_part() {
     talk.typed(id, b"echo from-talk; stty size\r").unwrap();
     until(&incoming, &mut screen, id, "24 80");
     assert!(!screen.text().contains("from-look"));
+    assert!(matches!(look.call(Request::Read { session: id }).unwrap(), Reply::Text(t) if t.contains("24 80")));
     let mut other = Screen::new(Size::new(80, 24));
     until(&seen, &mut other, id, "24 80");
 
@@ -226,8 +227,10 @@ fn much_output_does_not_wait_for_a_client_that_does_not_read() {
     while !late.text().contains("\nall") {
         let (kind, body) = read_frame(&mut stuck, MAX_FRAME).unwrap().unwrap();
         bytes += body.len();
-        if matches!(kind, DATA | SCREEN) {
-            late.feed(split_session(&body).unwrap().1);
+        match kind {
+            DATA => drop(late.feed(split_session(&body).unwrap().1)),
+            SCREEN => drop(late.feed(split_screen(split_session(&body).unwrap().1).unwrap().2)),
+            _ => {}
         }
     }
     assert!(bytes < 8 << 20, "{bytes} bytes were kept for it");
@@ -244,4 +247,45 @@ fn a_client_that_sends_nonsense_is_let_go() {
         write_frame(&mut ours, &bad).unwrap();
         done.join().unwrap();
     }
+}
+
+#[test]
+fn every_client_is_told_the_size() {
+    let s = setup();
+    let (big, incoming) = join(&s, Access::Owner);
+    big.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    let id = shell(&big, &s.repo);
+    big.call(Request::Attach { session: id, cols: 120, rows: 40 }).unwrap();
+    let (phone, _seen) = join(&s, Access::Talk);
+    phone.call(Request::Attach { session: id, cols: 45, rows: 30 }).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut size = Size::new(80, 24);
+    while size != Size::new(45, 30) {
+        if let Incoming::Screen(_, now, _) = incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the new size comes") {
+            size = now;
+        }
+    }
+    s.hub.stop_all();
+}
+
+#[test]
+fn an_agent_that_reports_is_believed() {
+    let s = setup();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    c.call(Request::Watch).unwrap();
+    let id = shell(&c, &s.repo);
+    for status in [Status::Working, Status::Waiting, Status::Idle] {
+        c.call(Request::Report { session: id, status }).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the report is passed on") {
+                Incoming::Event(Event::Session(i)) if i.id == id && i.status == status => break,
+                _ => {}
+            }
+        }
+    }
+    let (full, _in) = join(&s, Access::Full);
+    assert!(full.call(Request::Report { session: id, status: Status::Working }).is_err(), "only from this machine");
+    s.hub.stop_all();
 }
