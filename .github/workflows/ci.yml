@@ -44,7 +44,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p rustro --locked
-      - run: npm install --no-save --no-package-lock playwright@1.57 && npx playwright install --with-deps --only-shell chromium
+      - run: npm install --no-save --no-package-lock playwright@1.66.1 && npx playwright install --with-deps --only-shell chromium
       - run: node crates/remote/tests/panel.mjs target/debug/rustro panel-files
       - uses: actions/upload-artifact@v5
         if: always()
