@@ -5,6 +5,9 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::devices::Device;
+use crate::server::Access;
+
 /// Changes when an older client could no longer talk to the server.
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 32 << 20;
@@ -82,6 +85,19 @@ pub enum Request {
     Close {
         session: u32,
     },
+    /// A code that lets one device in, once.
+    NewCode {
+        access: Access,
+    },
+    Devices,
+    /// None: no connections from elsewhere.
+    SetRemote {
+        remote: Option<Remote>,
+    },
+    GetRemote,
+    RemoveDevice {
+        device: u32,
+    },
     Shutdown,
 }
 
@@ -102,6 +118,8 @@ pub enum Reply {
     Worktree(Worktree),
     Session(SessionInfo),
     Changes(Vec<Change>),
+    Devices(Vec<Device>),
+    Remote(Option<Remote>),
     Text(String),
     Error(String),
 }
@@ -143,6 +161,15 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// The project's own folder, which cannot be removed.
     pub main: bool,
+}
+
+/// Where connections from elsewhere come in. Always on this machine only: something else brings them here.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub port: u16,
+    /// The names that the tunnel or VPN gives this machine, besides localhost.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
