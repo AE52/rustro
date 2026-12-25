@@ -82,6 +82,10 @@ pub enum Request {
     Stop {
         session: u32,
     },
+    /// The text on the screen of a session.
+    Read {
+        session: u32,
+    },
     /// An agent says what it does.
     Report {
         session: u32,

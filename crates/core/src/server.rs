@@ -34,9 +34,13 @@ pub enum Access {
 /// Every request is listed, so a new one cannot be forgotten here.
 fn needs(request: &Request) -> Access {
     match request {
-        Request::Hello { .. } | Request::Watch | Request::Changes { .. } | Request::Diff { .. } | Request::Attach { .. } | Request::Detach { .. } => {
-            Access::Look
-        }
+        Request::Read { .. }
+        | Request::Hello { .. }
+        | Request::Watch
+        | Request::Changes { .. }
+        | Request::Diff { .. }
+        | Request::Attach { .. }
+        | Request::Detach { .. } => Access::Look,
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
         Request::CreateWorktree { .. } | Request::RemoveWorktree { .. } | Request::Start { .. } | Request::Stop { .. } | Request::Close { .. } => {
             Access::Full
@@ -152,6 +156,9 @@ impl Hub {
             }),
         )?;
         sessions.insert(id, session.clone());
+        if self.hook.is_some() && agent == "claude" {
+            session.expect_report();
+        }
         drop(sessions);
         let info = session.info();
         self.tell(Event::Session(info.clone()));
@@ -232,6 +239,7 @@ impl Hub {
                 self.session(session)?.stop();
                 Reply::Done
             }
+            Request::Read { session } => Reply::Text(self.session(session)?.text()),
             Request::Report { session, status } => {
                 self.session(session)?.report(status);
                 Reply::Done

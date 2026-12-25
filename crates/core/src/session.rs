@@ -13,6 +13,8 @@ use crate::proto::{SessionInfo, Status, screen_frame};
 use crate::screen::{Screen, Size};
 use crate::{Error, Result, agents, err, lock, now};
 
+const SILENT_START: Duration = Duration::from_secs(4);
+
 /// Is told when what others see of the session has changed.
 pub type OnChange = Arc<dyn Fn(&SessionInfo) + Send + Sync>;
 
@@ -164,6 +166,22 @@ impl Session {
         if let Some(info) = now {
             (self.on_change)(&info);
         }
+    }
+
+    /// For an agent that reports by itself. One that has not said anything after a while asks something first, such as
+    /// whether it may trust the folder.
+    pub fn expect_report(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(SILENT_START);
+            if let Some(me) = me.upgrade().filter(|me| !me.reports.load(Ordering::Relaxed)) {
+                me.change(|i| {
+                    if i.status == Status::Idle {
+                        i.status = Status::Waiting;
+                    }
+                });
+            }
+        });
     }
 
     /// What the agent says that it does.

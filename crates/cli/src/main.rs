@@ -20,6 +20,7 @@ rustro worktree remove <project> <folder> [--force]
 rustro start <folder> <agent> [message]     agent: claude, codex, gemini, opencode, aider, shell
 rustro send <session> <text>                types the text and Enter
 rustro wait <session> [seconds]             until it does not work any more
+rustro show <session>                       the text on its screen
 rustro stop <session>
 rustro changes <folder>
 rustro remote                               whether other devices can connect
@@ -92,6 +93,7 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             let seconds = seconds.first().map_or(Ok(600), |s| s.parse().or_else(|_| err("the seconds are not a number")))?;
             return wait(number(session)?, Duration::from_secs(seconds));
         }
+        ["show", session] => ask(Request::Read { session: number(session)? })?,
         ["stop", session] => ask(Request::Stop { session: number(session)? })?,
         ["changes", path] => ask(Request::Changes { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
         ["remote"] => ask(Request::GetRemote)?,

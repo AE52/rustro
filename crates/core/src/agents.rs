@@ -68,7 +68,7 @@ pub fn command(name: &str, prompt: Option<&str>, hook: Option<&Path>) -> Option<
 pub fn status_of_title(title: &str) -> Option<Status> {
     let first = title.trim_start().chars().next()?;
     Some(match first {
-        '\u{2800}'..='\u{28ff}' | '✦' | '⏲' => Status::Working,
+        '\u{2800}'..='\u{28ff}' | '◐'..='◓' | '✦' | '⏲' => Status::Working,
         '✋' => Status::Waiting,
         '✳' | '◇' => Status::Idle,
         _ => {
@@ -89,6 +89,7 @@ mod tests {
     #[test]
     fn titles_tell_the_status() {
         assert_eq!(status_of_title("⠂ Fix the parser"), Some(Status::Working));
+        assert_eq!(status_of_title("◑ Fix the parser"), Some(Status::Working));
         assert_eq!(status_of_title("✳ Fix the parser"), Some(Status::Idle));
         assert_eq!(status_of_title("✋ gemini"), Some(Status::Waiting));
         assert_eq!(status_of_title("codex: Action Required"), Some(Status::Waiting));

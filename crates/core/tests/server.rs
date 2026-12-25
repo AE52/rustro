@@ -192,6 +192,7 @@ fn each_level_may_only_do_its_part() {
     talk.typed(id, b"echo from-talk; stty size\r").unwrap();
     until(&incoming, &mut screen, id, "24 80");
     assert!(!screen.text().contains("from-look"));
+    assert!(matches!(look.call(Request::Read { session: id }).unwrap(), Reply::Text(t) if t.contains("24 80")));
     let mut other = Screen::new(Size::new(80, 24));
     until(&seen, &mut other, id, "24 80");
 
