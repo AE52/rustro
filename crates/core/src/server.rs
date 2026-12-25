@@ -5,17 +5,21 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use serde::{Deserialize, Serialize};
+
+use crate::devices::Devices;
 use crate::outbox::{Next, Outbox};
-use crate::proto::{self, Call, Event, FromServer, Reply, Request, State, Status};
+use crate::proto::{self, Call, Event, FromServer, Remote, Reply, Request, State, Status};
 use crate::screen::Size;
 use crate::session::Session;
 use crate::store::Store;
 use crate::{Result, agents, err, lock, paths, worktree};
 
 /// What a client may do; each level includes the ones before it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "snake_case")]
 pub enum Access {
     /// See what there is.
     Look,
@@ -37,13 +41,26 @@ fn needs(request: &Request) -> Access {
         Request::CreateWorktree { .. } | Request::RemoveWorktree { .. } | Request::Start { .. } | Request::Stop { .. } | Request::Close { .. } => {
             Access::Full
         }
-        Request::AddProject { .. } | Request::RemoveProject { .. } | Request::Shutdown => Access::Owner,
+        Request::AddProject { .. }
+        | Request::RemoveProject { .. }
+        | Request::NewCode { .. }
+        | Request::Devices
+        | Request::GetRemote
+        | Request::SetRemote { .. }
+        | Request::RemoveDevice { .. }
+        | Request::Shutdown => Access::Owner,
     }
 }
 
 const MAX_SESSIONS: usize = 200;
 
+/// Opens or closes the way in from elsewhere.
+pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
+
 pub struct Hub {
+    pub devices: Arc<Devices>,
+    remote_file: PathBuf,
+    remote: OnceLock<Switch>,
     store: Mutex<Store>,
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
     watchers: Mutex<Vec<Weak<Outbox>>>,
@@ -57,6 +74,9 @@ impl Hub {
         paths::private_dir(home)?;
         let worktrees = if std::env::var_os("RUSTRO_HOME").is_some() { home.join("worktrees") } else { paths::user_home().join("rustro") };
         Ok(Arc::new(Hub {
+            devices: Arc::new(Devices::open(home)?),
+            remote_file: home.join("remote.json"),
+            remote: OnceLock::new(),
             store: Mutex::new(Store::open(home)?),
             sessions: Default::default(),
             watchers: Default::default(),
@@ -207,12 +227,44 @@ impl Hub {
                 self.tell(Event::SessionClosed(session));
                 Reply::Done
             }
+            Request::NewCode { access } => Reply::Text(self.devices.new_code(access)?),
+            Request::Devices => Reply::Devices(self.devices.list()),
+            Request::GetRemote => Reply::Remote(self.saved_remote()?),
+            Request::SetRemote { remote } => {
+                self.set_remote(remote.as_ref())?;
+                Reply::Done
+            }
+            Request::RemoveDevice { device } => {
+                self.devices.remove(device)?;
+                Reply::Done
+            }
             Request::Shutdown => {
                 self.stop_all();
                 (self.on_shutdown)();
                 Reply::Done
             }
         })
+    }
+
+    fn saved_remote(&self) -> Result<Option<Remote>> {
+        match std::fs::read(&self.remote_file) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn set_remote(&self, remote: Option<&Remote>) -> Result<()> {
+        let Some(switch) = self.remote.get() else { return err("this server takes no connections from elsewhere") };
+        switch(remote)?;
+        Ok(paths::write_private(&self.remote_file, &serde_json::to_vec_pretty(&remote)?)?)
+    }
+
+    /// Opens the way in as it was when the server ran last. At first there is none.
+    pub fn use_remote(&self, switch: Switch) -> Result<()> {
+        let saved = self.saved_remote()?;
+        let switch = self.remote.get_or_init(|| switch);
+        if saved.is_some() { switch(saved.as_ref()) } else { Ok(()) }
     }
 
     pub fn stop_all(&self) {

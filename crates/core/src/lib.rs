@@ -6,6 +6,7 @@ pub use alacritty_terminal;
 
 pub mod agents;
 pub mod client;
+pub mod devices;
 pub mod outbox;
 pub mod paths;
 pub mod proto;
