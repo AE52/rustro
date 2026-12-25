@@ -8,6 +8,7 @@ pub const BACK: u32 = 0x11151c;
 pub const SIDE: u32 = 0x0c1015;
 pub const RAISED: u32 = 0x1a202a;
 pub const LINE: u32 = 0x222a36;
+pub const SELECTED: u32 = 0x2d4a63;
 pub const TEXT: u32 = 0xd7dee8;
 pub const FAINT: u32 = 0x7d8a9c;
 pub const ACCENT: u32 = 0x5cc8d7;
