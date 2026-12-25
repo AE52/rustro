@@ -51,3 +51,33 @@ jobs:
         with:
           name: panel
           path: panel-files/*.png
+
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        run: [clippy, test]
+        # Few macOS machines are given at a time.
+        exclude:
+          - os: macos-latest
+            run: clippy
+        include:
+          - run: clippy
+            command: cargo clippy -p rustro-app --all-targets --locked
+          - run: test
+            command: cargo test -p rustro-app --locked
+    name: app ${{ matrix.run }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libasound2-dev
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.run }}
+      - run: ${{ matrix.command }}

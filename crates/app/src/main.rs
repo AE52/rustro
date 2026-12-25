@@ -1,0 +1,394 @@
+//! The desktop app: projects and sessions on the left, the chosen session on the right.
+
+mod colors;
+mod field;
+mod keys;
+mod link;
+mod terminal;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use futures::StreamExt;
+use gpui::{
+    AnyElement, App, Bounds, Context, Entity, Focusable, MouseButton, PathPromptOptions, Render, SharedString, Subscription, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
+};
+use rustro_core::proto::{Project, Reply, Request, SessionInfo, State, Status, Worktree};
+use rustro_core::{Result, lock};
+
+use field::{Done, Field};
+use link::Link;
+use terminal::TerminalView;
+
+struct Root {
+    link: Arc<Link>,
+    terminal: Entity<TerminalView>,
+    /// The project that gets a new worktree, and the field for its name.
+    naming: Option<(String, Entity<Field>, Subscription)>,
+    /// The worktree whose agents to choose from are shown.
+    choosing: Option<String>,
+    problem: Option<SharedString>,
+}
+
+fn status_color(status: Status) -> u32 {
+    match status {
+        Status::Working => colors::WORKING,
+        Status::Waiting => colors::WAITING,
+        Status::Idle => colors::DONE,
+        Status::Ended => colors::FAINT,
+    }
+}
+
+fn status_text(status: Status) -> &'static str {
+    match status {
+        Status::Working => "çalışıyor",
+        Status::Waiting => "seni bekliyor",
+        Status::Idle => "hazır",
+        Status::Ended => "bitti",
+    }
+}
+
+fn session_name(s: &SessionInfo) -> String {
+    let title = s.title.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '~' | '/')).trim();
+    [s.name.as_str(), title, s.agent.as_str()].into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_owned()
+}
+
+impl Root {
+    fn new(link: Arc<Link>, mut woken: futures::channel::mpsc::UnboundedReceiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let terminal = cx.new(|cx| TerminalView::new(link.clone(), window, cx));
+        cx.spawn(async move |this, cx| {
+            while woken.next().await.is_some() {
+                let shown = this.update(cx, |this, cx| {
+                    this.link.looked();
+                    this.terminal.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let first = lock(&link.state).sessions.iter().rev().find(|s| s.status != Status::Ended).map(|s| s.id);
+        terminal.update(cx, |t, _| t.session = first);
+        terminal.focus_handle(cx).focus(window, cx);
+        Root { link, terminal, naming: None, choosing: None, problem: None }
+    }
+
+    fn choose(&mut self, session: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |t, cx| {
+            t.session = session;
+            cx.notify();
+        });
+        self.terminal.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Asks the server without holding the window up.
+    fn ask(
+        &mut self,
+        request: Request,
+        then: impl FnOnce(&mut Self, Reply, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.problem = None;
+        let client = self.link.client.clone();
+        let reply = cx.background_executor().spawn(async move { client.call(request) });
+        cx.spawn_in(window, async move |this, cx| {
+            let reply: Result<Reply> = reply.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match reply {
+                    Ok(reply) => then(this, reply, window, cx),
+                    Err(e) => this.problem = Some(e.0.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start(&mut self, cwd: String, agent: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing = None;
+        self.ask(
+            Request::Start { cwd, agent, prompt: None, cols: 120, rows: 40 },
+            |this, reply, window, cx| {
+                if let Reply::Session(s) = reply {
+                    this.choose(Some(s.id), window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Projeyi ekle".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.first().map(|p| p.to_string_lossy().into_owned()) else { return };
+            let _ = this.update_in(cx, |this, window, cx| this.ask(Request::AddProject { path }, |_, _, _, _| {}, window, cx));
+        })
+        .detach();
+    }
+
+    fn name_worktree(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| Field::new("işin adı, sonra Enter", cx));
+        field.focus_handle(cx).focus(window, cx);
+        let id = project.clone();
+        let done = cx.subscribe_in(&field, window, move |this, _, done: &Done, window, cx| {
+            this.naming = None;
+            match done {
+                Done::Entered(name) if !name.is_empty() => {
+                    let request = Request::CreateWorktree { project: id.clone(), name: name.clone(), base: None };
+                    this.ask(
+                        request,
+                        |this, reply, _, _| {
+                            if let Reply::Worktree(w) = reply {
+                                this.choosing = Some(w.path);
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+            this.terminal.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        });
+        self.naming = Some((project, field, done));
+        cx.notify();
+    }
+
+    fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id.into())
+            .flex_none()
+            .px_2()
+            .py(px(2.))
+            .rounded_sm()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(colors::FAINT))
+            .hover(|s| s.bg(rgb(colors::RAISED)).text_color(rgb(colors::TEXT)))
+            .child(text.into())
+    }
+
+    fn session_row(&self, s: &SessionInfo, chosen: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = s.id;
+        div()
+            .id(("session", id as usize))
+            .flex()
+            .items_center()
+            .gap_2()
+            .ml_4()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .when(chosen, |d| d.bg(rgb(colors::RAISED)))
+            .hover(|d| d.bg(rgb(colors::RAISED)))
+            .on_click(cx.listener(move |this, _, window, cx| this.choose(Some(id), window, cx)))
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(status_color(s.status))))
+            .child(div().flex_1().min_w_0().truncate().child(session_name(s)))
+            .child(div().flex_none().text_xs().text_color(rgb(colors::FAINT)).child(status_text(s.status)))
+            .into_any_element()
+    }
+
+    fn worktree(&self, w: &Worktree, state: &State, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.terminal.read(cx).session;
+        let path = w.path.clone();
+        let open = self.choosing.as_ref() == Some(&w.path);
+        let mut out = div().flex().flex_col().gap(px(1.)).child(
+            div()
+                .flex()
+                .items_center()
+                .px_2()
+                .h(px(26.))
+                .child(
+                    div().flex_1().min_w_0().truncate().text_color(rgb(colors::FAINT)).child(w.branch.clone().unwrap_or_else(|| "(dal yok)".into())),
+                )
+                .child(Self::button(format!("new {}", w.path), if open { "vazgeç" } else { "+ ajan" }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.choosing = if this.choosing.as_ref() == Some(&path) { None } else { Some(path.clone()) };
+                        cx.notify();
+                    },
+                ))),
+        );
+        if open {
+            out = out.child(div().flex().flex_wrap().gap_1().ml_4().children(state.agents.iter().map(|agent| {
+                let (cwd, name) = (w.path.clone(), agent.clone());
+                Self::button(format!("start {agent} {}", w.path), agent.clone())
+                    .bg(rgb(colors::RAISED))
+                    .on_click(cx.listener(move |this, _, window, cx| this.start(cwd.clone(), name.clone(), window, cx)))
+            })));
+        }
+        out.children(state.sessions.iter().filter(|s| s.cwd == w.path).map(|s| self.session_row(s, chosen == Some(s.id), cx))).into_any_element()
+    }
+
+    fn project(&self, p: &Project, state: &State, cx: &mut Context<Self>) -> AnyElement {
+        let id = p.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mb_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(p.name.clone()))
+                    .child(
+                        Self::button(format!("worktree {}", p.id), "+ yeni iş")
+                            .on_click(cx.listener(move |this, _, window, cx| this.name_worktree(id.clone(), window, cx))),
+                    ),
+            )
+            .children(self.naming.as_ref().filter(|(of, ..)| *of == p.id).map(|(_, field, _)| div().px_2().child(field.clone())))
+            .children(p.worktrees.iter().map(|w| self.worktree(w, state, cx)))
+            .into_any_element()
+    }
+
+    fn top_bar(&self, s: Option<&SessionInfo>, cx: &mut Context<Self>) -> AnyElement {
+        let bar = div().flex().flex_none().items_center().gap_2().h(px(40.)).px_3().border_b_1().border_color(rgb(colors::LINE));
+        let Some(s) = s else { return bar.into_any_element() };
+        let (id, ended) = (s.id, s.status == Status::Ended);
+        bar.child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(status_color(s.status))))
+            .child(div().flex_1().min_w_0().truncate().child(session_name(s)))
+            .child(div().flex_none().text_xs().text_color(rgb(colors::FAINT)).child(match s.exit_code {
+                Some(code) => format!("bitti, kod {code}"),
+                None => status_text(s.status).into(),
+            }))
+            .child(Self::button("copy", "ekranı kopyala").on_click(cx.listener(|this, _, _, cx| this.terminal.read(cx).copy_screen(cx))))
+            .child(Self::button("stop", if ended { "kaldır" } else { "durdur" }).on_click(cx.listener(move |this, _, window, cx| {
+                if ended {
+                    this.ask(Request::Close { session: id }, |this, _, window, cx| this.choose(None, window, cx), window, cx);
+                } else {
+                    this.ask(Request::Stop { session: id }, |_, _, _, _| {}, window, cx);
+                }
+            })))
+            .into_any_element()
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = lock(&self.link.state).clone();
+        let chosen = self.terminal.read(cx).session.and_then(|id| state.sessions.iter().find(|s| s.id == id));
+        let problem = if self.link.lost.load(Ordering::Acquire) {
+            Some("Sunucuyla bağlantı koptu. Uygulamayı yeniden aç.".into())
+        } else {
+            self.problem.clone()
+        };
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(colors::BACK))
+            .text_color(rgb(colors::TEXT))
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(280.))
+                    .h_full()
+                    .bg(rgb(colors::SIDE))
+                    .border_r_1()
+                    .border_color(rgb(colors::LINE))
+                    // Room for the window's own buttons.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_end()
+                            .h(px(40.))
+                            .px_2()
+                            .child(Self::button("add", "+ proje").on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx)))),
+                    )
+                    .child(
+                        div()
+                            .id("projects")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .when(state.projects.is_empty(), |d| {
+                                d.child(div().p_2().text_color(rgb(colors::FAINT)).child("Başlamak için bir git projesi ekle."))
+                            })
+                            .children(state.projects.iter().map(|p| self.project(p, &state, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.top_bar(chosen, cx))
+                    .children(problem.map(|text| {
+                        div().id("problem").flex_none().px_3().py_2().bg(rgb(0x3a1f26)).cursor_pointer().child(text).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.problem = None;
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .child(if chosen.is_some() {
+                        div().flex_1().min_h_0().child(self.terminal.clone())
+                    } else {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgb(colors::FAINT))
+                            .child("Soldan bir oturum seç ya da yeni bir ajan başlat.")
+                    }),
+            )
+    }
+}
+
+fn main() {
+    let (link, woken) = match Link::open() {
+        Ok(open) => open,
+        Err(e) => {
+            eprintln!("rustro: {e}");
+            std::process::exit(1);
+        }
+    };
+    gpui_platform::application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Rustro".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(13.), px(13.))),
+            }),
+            window_min_size: Some(size(px(640.), px(400.))),
+            ..Default::default()
+        };
+        // The sessions go on in the server.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let opened = cx.open_window(options, |window, cx| cx.new(|cx| Root::new(link, woken, window, cx)));
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("rustro: the window cannot be opened: {e}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
