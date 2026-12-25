@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::outbox::Outbox;
@@ -30,12 +32,30 @@ impl View {
     }
 }
 
-pub struct Session {
-    info: Mutex<SessionInfo>,
-    view: Mutex<View>,
+/// What is kept of a session on the disk.
+#[derive(Serialize, Deserialize)]
+pub struct Kept {
+    info: SessionInfo,
+    conversation: Option<String>,
+    cols: u16,
+    rows: u16,
+    screen: String,
+}
+
+struct Pty {
     input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     pid: Option<u32>,
+}
+
+pub struct Session {
+    info: Mutex<SessionInfo>,
+    view: Mutex<View>,
+    /// None: it ran before the server was started.
+    pty: Option<Pty>,
+    conversation: Mutex<Option<String>>,
+    /// Something has changed since it was kept last.
+    changed: AtomicBool,
     /// The agent says itself what it does; its title is not asked any more.
     reports: AtomicBool,
     on_change: OnChange,
@@ -100,11 +120,12 @@ impl Session {
                 status: Status::Idle,
                 created: now(),
                 exit_code: None,
+                can_continue: false,
             }),
             view: Mutex::new(View { screen: Screen::new(size), clients: vec![] }),
-            input: Mutex::new(input),
-            master: Mutex::new(pair.master),
-            pid: child.process_id(),
+            pty: Some(Pty { input: Mutex::new(input), master: Mutex::new(pair.master), pid: child.process_id() }),
+            conversation: Mutex::new(None),
+            changed: AtomicBool::new(true),
             reports: AtomicBool::new(false),
             on_change,
         });
@@ -123,6 +144,46 @@ impl Session {
         Ok(session)
     }
 
+    /// A session as it was when it was kept. Its program is gone.
+    pub fn restore(kept: Kept, on_change: OnChange) -> Arc<Self> {
+        let mut info = kept.info;
+        info.status = Status::Ended;
+        let mut screen = Screen::new(Size::new(kept.cols, kept.rows));
+        screen.feed(kept.screen.as_bytes());
+        Arc::new(Session {
+            info: Mutex::new(info),
+            view: Mutex::new(View { screen, clients: vec![] }),
+            pty: None,
+            conversation: Mutex::new(kept.conversation),
+            changed: AtomicBool::new(false),
+            reports: AtomicBool::new(false),
+            on_change,
+        })
+    }
+
+    /// What to keep of it. None: nothing has changed since the last time.
+    pub fn keep(&self) -> Option<Kept> {
+        self.changed.swap(false, Ordering::Relaxed).then(|| {
+            let (size, screen) = {
+                let v = lock(&self.view);
+                (v.screen.size(), v.screen.snapshot())
+            };
+            let screen = String::from_utf8_lossy(&screen).into_owned();
+            Kept { info: self.info(), conversation: self.conversation(), cols: size.cols, rows: size.rows, screen }
+        })
+    }
+
+    pub fn conversation(&self) -> Option<String> {
+        lock(&self.conversation).clone()
+    }
+
+    /// The conversation that the agent is in, so that it can be gone on with later.
+    pub fn in_conversation(&self, name: String) {
+        *lock(&self.conversation) = Some(name);
+        self.changed.store(true, Ordering::Relaxed);
+        self.change(|i| i.can_continue = true);
+    }
+
     fn printed(&self, data: &[u8]) {
         let told = {
             let mut v = lock(&self.view);
@@ -131,6 +192,7 @@ impl Session {
             v.clients.retain(|c| c.upgrade().inspect(|c| c.output(id, data)).is_some());
             told
         };
+        self.changed.store(true, Ordering::Relaxed);
         if !told.answers.is_empty() {
             let _ = self.write(told.answers.as_bytes());
         }
@@ -164,6 +226,7 @@ impl Session {
             (*info != before).then(|| info.clone())
         };
         if let Some(info) = now {
+            self.changed.store(true, Ordering::Relaxed);
             (self.on_change)(&info);
         }
     }
@@ -207,7 +270,8 @@ impl Session {
     }
 
     fn write(&self, data: &[u8]) -> Result<()> {
-        let mut input = lock(&self.input);
+        let Some(pty) = &self.pty else { return err("the session has ended") };
+        let mut input = lock(&pty.input);
         input.write_all(data)?;
         Ok(input.flush()?)
     }
@@ -255,7 +319,9 @@ impl Session {
         let mut v = lock(&self.view);
         if v.screen.size() != size {
             v.screen.resize(size);
-            let _ = lock(&self.master).resize(pty_size(size));
+            if let Some(pty) = &self.pty {
+                let _ = lock(&pty.master).resize(pty_size(size));
+            }
             // The others would go on drawing with the size it had.
             let id = lock(&self.info).id;
             let frame = v.frame(id);
@@ -265,7 +331,7 @@ impl Session {
 
     /// Asks the program and all it has started to end, and makes them after a while.
     pub fn stop(self: &Arc<Self>) {
-        let Some(pid) = self.pid.filter(|_| self.info().status != Status::Ended) else { return };
+        let Some(pid) = self.pty.as_ref().and_then(|p| p.pid).filter(|_| self.info().status != Status::Ended) else { return };
         signal(pid, false);
         let me = self.clone();
         std::thread::spawn(move || {

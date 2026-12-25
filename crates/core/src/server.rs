@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,9 +14,9 @@ use crate::devices::Devices;
 use crate::outbox::{Next, Outbox};
 use crate::proto::{self, Call, Event, FromServer, Remote, Reply, Request, State, Status};
 use crate::screen::Size;
-use crate::session::Session;
+use crate::session::{OnChange, Session};
 use crate::store::Store;
-use crate::{Result, agents, err, lock, paths, worktree};
+use crate::{Error, Result, agents, err, lock, paths, worktree};
 
 /// What a client may do; each level includes the ones before it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -42,9 +43,12 @@ fn needs(request: &Request) -> Access {
         | Request::Attach { .. }
         | Request::Detach { .. } => Access::Look,
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
-        Request::CreateWorktree { .. } | Request::RemoveWorktree { .. } | Request::Start { .. } | Request::Stop { .. } | Request::Close { .. } => {
-            Access::Full
-        }
+        Request::CreateWorktree { .. }
+        | Request::RemoveWorktree { .. }
+        | Request::Start { .. }
+        | Request::Continue { .. }
+        | Request::Stop { .. }
+        | Request::Close { .. } => Access::Full,
         Request::AddProject { .. }
         | Request::RemoveProject { .. }
         | Request::NewCode { .. }
@@ -58,6 +62,7 @@ fn needs(request: &Request) -> Access {
 }
 
 const MAX_SESSIONS: usize = 200;
+const KEEP_EVERY: Duration = Duration::from_secs(5);
 
 /// Opens or closes the way in from elsewhere.
 pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
@@ -66,6 +71,9 @@ pub struct Hub {
     pub devices: Arc<Devices>,
     remote_file: PathBuf,
     hook: Option<PathBuf>,
+    kept: PathBuf,
+    /// Held while files of sessions are written or removed.
+    keeping: Mutex<()>,
     remote: OnceLock<Switch>,
     store: Mutex<Store>,
     sessions: Mutex<BTreeMap<u32, Arc<Session>>>,
@@ -84,6 +92,8 @@ impl Hub {
             remote_file: home.join("remote.json"),
             remote: OnceLock::new(),
             hook: None,
+            kept: home.join("sessions"),
+            keeping: Default::default(),
             store: Mutex::new(Store::open(home)?),
             sessions: Default::default(),
             watchers: Default::default(),
@@ -136,33 +146,118 @@ impl Hub {
                     .map_or_else(|| err(format!("{agent} is not known, or takes no first message")), Ok)?,
             ),
         };
+        self.launch(cwd, agent, argv, size, None)
+    }
+
+    fn go_on(self: &Arc<Self>, id: u32, size: Size) -> Result<Reply> {
+        let old = self.session(id)?;
+        let info = old.info();
+        if info.status != Status::Ended {
+            return err("the session still runs");
+        }
+        let cwd = self.known(&info.cwd)?;
+        let argv = old.conversation().and_then(|c| agents::continue_command(&info.agent, &c, self.hook.as_deref()));
+        if argv.is_none() {
+            return err("this session has no conversation to go on with");
+        }
+        self.launch(cwd, &info.agent, argv, size, Some(&old))
+    }
+
+    /// `old`: the session whose place the new one takes.
+    fn launch(self: &Arc<Self>, cwd: PathBuf, agent: &str, argv: Option<Vec<String>>, size: Size, old: Option<&Session>) -> Result<Reply> {
         // Held until the session is in the list: a program that ends at once must be found there.
         let mut sessions = lock(&self.sessions);
-        if sessions.len() >= MAX_SESSIONS {
+        let old = old.map(|o| (o.info(), o.conversation()));
+        if old.as_ref().is_some_and(|(o, _)| !sessions.contains_key(&o.id)) {
+            return err("there is no such session");
+        }
+        if sessions.len() >= MAX_SESSIONS + usize::from(old.is_some()) {
             return err("there are too many sessions");
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let hub = Arc::downgrade(self);
-        let session = Session::start(
-            id,
-            agent,
-            argv,
-            cwd,
-            size,
-            Arc::new(move |info| {
-                if let Some(hub) = hub.upgrade() {
-                    hub.tell(Event::Session(info.clone()));
-                }
-            }),
-        )?;
+        let session = Session::start(id, agent, argv, cwd, size, self.on_change())?;
         sessions.insert(id, session.clone());
+        if let Some((o, _)) = &old {
+            sessions.remove(&o.id);
+        }
+        drop(sessions);
         if self.hook.is_some() && agent == "claude" {
             session.expect_report();
         }
-        drop(sessions);
+        if let Some((o, conversation)) = old {
+            session.rename(&o.name);
+            if let Some(c) = conversation {
+                session.in_conversation(c);
+            }
+            // The new file first: there is always one that knows the conversation.
+            self.keep_all();
+            self.forget(o.id);
+        }
         let info = session.info();
         self.tell(Event::Session(info.clone()));
         Ok(Reply::Session(info))
+    }
+
+    fn on_change(self: &Arc<Self>) -> OnChange {
+        let hub = Arc::downgrade(self);
+        Arc::new(move |info| {
+            if let Some(hub) = hub.upgrade() {
+                hub.tell(Event::Session(info.clone()));
+            }
+        })
+    }
+
+    fn kept_file(&self, id: u32) -> PathBuf {
+        self.kept.join(format!("{id}.json"))
+    }
+
+    /// For a session that is not in the list any more.
+    fn forget(&self, id: u32) {
+        let keeping = lock(&self.keeping);
+        let _ = std::fs::remove_file(self.kept_file(id));
+        drop(keeping);
+        self.tell(Event::SessionClosed(id));
+    }
+
+    /// Lists the sessions of the last time, as ended, and keeps what the new ones show from now on.
+    pub fn restore(self: &Arc<Self>) -> Result<()> {
+        paths::private_dir(&self.kept)?;
+        for entry in std::fs::read_dir(&self.kept)? {
+            let file = entry?.path();
+            let Some(id) = file.file_stem().and_then(|n| n.to_str()?.parse::<u32>().ok()) else { continue };
+            // Also the number of a file that cannot be read is not given again: that would overwrite it.
+            self.next.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+            match std::fs::read(&file).map_err(Error::from).and_then(|data| Ok(serde_json::from_slice(&data)?)) {
+                Ok(kept) => drop(lock(&self.sessions).insert(id, Session::restore(kept, self.on_change()))),
+                Err(e) => eprintln!("rustro: {} cannot be read: {e}", file.display()),
+            }
+        }
+        let hub = Arc::downgrade(self);
+        std::thread::Builder::new().name("keep".into()).spawn(move || {
+            loop {
+                std::thread::sleep(KEEP_EVERY);
+                let Some(hub) = hub.upgrade() else { return };
+                hub.keep_all();
+            }
+        })?;
+        Ok(())
+    }
+
+    fn keep_all(&self) {
+        let all: Vec<_> = lock(&self.sessions).iter().map(|(id, s)| (*id, s.clone())).collect();
+        for (id, session) in all {
+            let _keeping = lock(&self.keeping);
+            if !lock(&self.sessions).contains_key(&id) {
+                continue;
+            }
+            let Some(kept) = session.keep() else { continue };
+            let saved = paths::private_dir(&self.kept)
+                .map_err(Error::from)
+                .and_then(|()| Ok(paths::write_private(&self.kept_file(id), &serde_json::to_vec(&kept)?)?));
+            if let Err(e) = saved {
+                eprintln!("rustro: session {id} could not be kept: {e}");
+            }
+        }
     }
 
     fn answer(self: &Arc<Self>, request: Request, access: Access, out: &Arc<Outbox>) -> Result<Reply> {
@@ -216,6 +311,7 @@ impl Hub {
             Request::Changes { path } => Reply::Changes(worktree::changes(&self.known(&path)?)?),
             Request::Diff { path, file } => Reply::Text(worktree::diff(&self.known(&path)?, &file)?),
             Request::Start { cwd, agent, prompt, cols, rows } => self.start(&cwd, &agent, prompt.as_deref(), Size::new(cols, rows))?,
+            Request::Continue { session, cols, rows } => self.go_on(session, Size::new(cols, rows))?,
             Request::Attach { session, cols, rows } => {
                 let s = self.session(session)?;
                 // One that may only look must not change how it looks for the others.
@@ -240,8 +336,12 @@ impl Hub {
                 Reply::Done
             }
             Request::Read { session } => Reply::Text(self.session(session)?.text()),
-            Request::Report { session, status } => {
-                self.session(session)?.report(status);
+            Request::Report { session, status, conversation } => {
+                let session = self.session(session)?;
+                if let Some(c) = conversation.filter(|c| agents::is_conversation(c)) {
+                    session.in_conversation(c);
+                }
+                session.report(status);
                 Reply::Done
             }
             Request::Close { session } => {
@@ -249,7 +349,7 @@ impl Hub {
                     return err("the session still runs");
                 }
                 lock(&self.sessions).remove(&session);
-                self.tell(Event::SessionClosed(session));
+                self.forget(session);
                 Reply::Done
             }
             Request::NewCode { access } => Reply::Text(self.devices.new_code(access)?),
@@ -292,15 +392,17 @@ impl Hub {
         if saved.is_some() { switch(saved.as_ref()) } else { Ok(()) }
     }
 
+    /// Ends all sessions and keeps what they showed last.
     pub fn stop_all(&self) {
         let all: Vec<_> = lock(&self.sessions).values().cloned().collect();
         all.iter().for_each(|s| s.stop());
         for _ in 0..35 {
             if all.iter().all(|s| s.info().status == Status::Ended) {
-                return;
+                break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
+        self.keep_all();
     }
 
     /// Serves one client until it leaves.
@@ -375,6 +477,7 @@ mod local {
         if held.try_lock().is_err() {
             return err("Rustro's server already runs");
         }
+        hub.restore()?;
         let path = socket(home);
         // Whoever made it is gone: the lock is ours.
         let _ = std::fs::remove_file(&path);
