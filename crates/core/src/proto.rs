@@ -17,7 +17,8 @@ pub const MAX_CLIENT_FRAME: usize = 1 << 20;
 pub const JSON: u8 = b'j';
 /// Server: more output of a session. Client: typed bytes.
 pub const DATA: u8 = b'd';
-/// Server: all of a session's screen. What the client had of it is to be thrown away.
+/// Server: all of a session's screen, after its columns and rows (u16 each). What the client had of it is to be thrown
+/// away. It also comes when another client has changed the size.
 pub const SCREEN: u8 = b's';
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -222,6 +223,16 @@ pub fn session_frame(kind: u8, session: u32, data: &[u8]) -> Vec<u8> {
 pub fn split_session(body: &[u8]) -> Option<(u32, &[u8])> {
     let (id, data) = body.split_first_chunk::<4>()?;
     Some((u32::from_be_bytes(*id), data))
+}
+
+pub fn screen_frame(session: u32, cols: u16, rows: u16, data: &[u8]) -> Vec<u8> {
+    frame(SCREEN, &[&session.to_be_bytes(), &cols.to_be_bytes(), &rows.to_be_bytes(), data])
+}
+
+/// The columns, the rows and the output of a screen, after `split_session`.
+pub fn split_screen(body: &[u8]) -> Option<(u16, u16, &[u8])> {
+    let (size, data) = body.split_first_chunk::<4>()?;
+    Some((u16::from_be_bytes([size[0], size[1]]), u16::from_be_bytes([size[2], size[3]]), data))
 }
 
 /// None at the end of the stream, if it ends between two frames.

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0c1015">
+<title>Rustro</title>
+<link rel="stylesheet" href="xterm.css">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<p id="lost" role="status" hidden></p>
+
+<form id="pair" hidden>
+  <h1>Rustro</h1>
+  <p data-t="pairHelp"></p>
+  <label><span data-t="code"></span><input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required></label>
+  <label><span data-t="name"></span><input id="name" maxlength="60"></label>
+  <button data-t="pairNow"></button>
+  <p id="pair-problem" role="alert"></p>
+</form>
+
+<main id="list" hidden></main>
+
+<section id="session" hidden>
+  <header>
+    <button id="back" data-label="back">‹</button>
+    <i class="dot"></i>
+    <strong id="title"></strong>
+    <small id="state"></small>
+  </header>
+  <div id="terminal"></div>
+  <div id="keys" role="toolbar" data-label="keys">
+    <button data-key="esc">Esc</button><button data-key="tab">Tab</button><button data-key="stab">⇧Tab</button><button data-key="up" data-label="up">↑</button><button data-key="down" data-label="down">↓</button><button data-key="left" data-label="left">←</button><button data-key="right" data-label="right">→</button><button data-key="stop">Ctrl-C</button><button data-key="enter" data-label="enter">⏎</button>
+  </div>
+  <form id="write">
+    <textarea id="text" rows="1" enterkeyhint="send" data-label="message"></textarea>
+    <button data-t="send"></button>
+  </form>
+</section>
+
+<script src="xterm.js"></script>
+<script src="fit.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

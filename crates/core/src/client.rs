@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::proto::{self, Call, Event, FromServer, Reply, Request};
+use crate::screen::Size;
 use crate::{Error, Result, err, lock};
 
 /// What the server says without being asked.
@@ -15,7 +16,7 @@ use crate::{Error, Result, err, lock};
 pub enum Incoming {
     Event(Event),
     Output(u32, Vec<u8>),
-    Screen(u32, Vec<u8>),
+    Screen(u32, Size, Vec<u8>),
     /// The connection is gone. Nothing comes after this.
     Lost,
 }
@@ -53,7 +54,12 @@ impl Client {
                     },
                     proto::DATA | proto::SCREEN => {
                         let Some((id, data)) = proto::split_session(&body) else { break };
-                        if kind == proto::DATA { Incoming::Output(id, data.to_vec()) } else { Incoming::Screen(id, data.to_vec()) }
+                        if kind == proto::DATA {
+                            Incoming::Output(id, data.to_vec())
+                        } else {
+                            let Some((cols, rows, data)) = proto::split_screen(data) else { break };
+                            Incoming::Screen(id, Size::new(cols, rows), data.to_vec())
+                        }
                     }
                     _ => continue,
                 };
