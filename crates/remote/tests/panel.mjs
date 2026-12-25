@@ -49,6 +49,7 @@ try {
   await page.click("[data-key=stop]"); await page.fill("#text", "echo son-$((1+1))"); await page.click("#write button");
   check("Ctrl-C stops a program", await until("son-2"));
   check("nothing is wider than the screen", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  check("all keys are in view", await page.evaluate(() => { const k = document.querySelector("#keys"); return k.scrollWidth <= k.clientWidth; }));
   await page.screenshot({ path: `${dir}/3-session.png` });
   await page.reload(); await page.waitForSelector("#list .row");
   check("the device is still known after a reload", true);

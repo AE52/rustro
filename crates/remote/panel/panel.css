@@ -31,8 +31,8 @@ small { color: var(--faint); font-size: 13px; white-space: nowrap; }
 #back { background: none; font-size: 28px; line-height: 1; min-width: 44px; padding: 0; }
 #title { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #terminal { flex: 1; min-height: 0; background: var(--back); padding: 6px; overflow: hidden; }
-#keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; scrollbar-width: none; }
-#keys button { flex: 1 0 auto; min-width: 46px; padding: 0 10px; font-size: 14px; }
+#keys { display: flex; gap: 4px; padding: 6px 8px; overflow-x: auto; scrollbar-width: none; }
+#keys button { flex: 1 0 auto; min-width: 32px; padding: 0 5px; font-size: 13px; }
 #write { display: flex; gap: 8px; padding: 2px 8px 8px; align-items: end; }
 #write textarea { resize: none; max-height: 30dvh; }
 .look #keys, .look #write { display: none; }

@@ -10,6 +10,8 @@ document.documentElement.lang = language;
 for (const e of document.querySelectorAll("[data-t]")) e.textContent = t[e.dataset.t];
 for (const e of document.querySelectorAll("[data-label]")) e.setAttribute("aria-label", t[e.dataset.label]);
 
+document.getElementById("text").placeholder = t.message;
+
 const $ = (id) => document.getElementById(id);
 const JSON_FRAME = 106, DATA = 100, SCREEN = 115;
 const KEYS = { esc: "\x1b", tab: "\t", stab: "\x1b[Z", stop: "\x03", enter: "\r" };
