@@ -118,7 +118,7 @@ impl Root {
         let first = lock(&link.state).sessions.iter().rev().find(|s| s.status != Status::Ended).map(|s| s.id);
         terminal.update(cx, |t, _| t.session = first);
         terminal.focus_handle(cx).focus(window, cx);
-        let changes = cx.new(|_| Changes::new(link.clone()));
+        let changes = cx.new(|cx| Changes::new(link.clone(), cx));
         let known = lock(&link.state).sessions.iter().map(|s| (s.id, s.status)).collect();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
@@ -239,7 +239,7 @@ impl Root {
         cx.notify();
     }
 
-    fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    pub fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id.into())
             .flex_none()
@@ -345,6 +345,21 @@ impl Root {
                 },
             )))
             .child(Self::button("copy", "ekranı kopyala").on_click(cx.listener(|this, _, _, cx| this.terminal.read(cx).copy_screen(cx))))
+            .when(ended && s.can_continue, |d| {
+                d.child(Self::button("continue", "devam et").text_color(rgb(colors::ACCENT)).on_click(cx.listener(move |this, _, window, cx| {
+                    let request = Request::Continue { session: id, cols: 120, rows: 40 };
+                    this.ask(
+                        request,
+                        |this, reply, window, cx| {
+                            if let Reply::Session(s) = reply {
+                                this.choose(Some(s.id), window, cx);
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                })))
+            })
             .child(Self::button("stop", if ended { "kaldır" } else { "durdur" }).on_click(cx.listener(move |this, _, window, cx| {
                 if ended {
                     this.ask(Request::Close { session: id }, |this, _, window, cx| this.choose(None, window, cx), window, cx);
