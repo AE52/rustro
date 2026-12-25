@@ -58,6 +58,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         run: [clippy, test]
+        # Few macOS machines are given at a time.
+        exclude:
+          - os: macos-latest
+            run: clippy
         include:
           - run: clippy
             command: cargo clippy -p rustro-app --all-targets --locked
