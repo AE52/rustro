@@ -276,7 +276,7 @@ fn an_agent_that_reports_is_believed() {
     c.call(Request::Watch).unwrap();
     let id = shell(&c, &s.repo);
     for status in [Status::Working, Status::Waiting, Status::Idle] {
-        c.call(Request::Report { session: id, status }).unwrap();
+        c.call(Request::Report { session: id, status, conversation: None }).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             match incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the report is passed on") {
@@ -286,6 +286,42 @@ fn an_agent_that_reports_is_believed() {
         }
     }
     let (full, _in) = join(&s, Access::Full);
-    assert!(full.call(Request::Report { session: id, status: Status::Working }).is_err(), "only from this machine");
+    assert!(full.call(Request::Report { session: id, status: Status::Working, conversation: None }).is_err(), "only from this machine");
+    s.hub.stop_all();
+}
+
+#[test]
+fn sessions_are_listed_again_after_a_restart() {
+    let mut s = setup();
+    s.hub.restore().unwrap();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    let (kept, closed) = (shell(&c, &s.repo), shell(&c, &s.repo));
+    c.call(Request::Rename { session: kept, name: "mine".into() }).unwrap();
+    c.call(Request::Attach { session: kept, cols: 90, rows: 20 }).unwrap();
+    c.typed(kept, b"echo left-$((40+2))\r").unwrap();
+    until(&incoming, &mut Screen::new(Size::new(90, 20)), kept, "left-42");
+    c.call(Request::Report { session: kept, status: Status::Idle, conversation: Some("--help".into()) }).unwrap();
+    assert!(c.call(Request::Continue { session: kept, cols: 80, rows: 24 }).is_err(), "it still runs");
+    c.call(Request::Watch).unwrap();
+    c.call(Request::Stop { session: closed }).unwrap();
+    until_ended(&incoming, closed);
+    s.hub.stop_all();
+    c.call(Request::Close { session: closed }).unwrap();
+
+    s.hub = Hub::new(&s.dir.path().join("home"), || {}).unwrap();
+    std::fs::write(s.dir.path().join("home/sessions/77.json"), "broken").unwrap();
+    s.hub.restore().unwrap();
+    let (c, _in) = join(&s, Access::Owner);
+    let Reply::State(state) = c.call(Request::Watch).unwrap() else { panic!() };
+    let [info] = &state.sessions[..] else { panic!("{:?}", state.sessions) };
+    assert_eq!((info.id, info.name.as_str(), info.status, info.can_continue), (kept, "mine", Status::Ended, false));
+    assert!(matches!(c.call(Request::Read { session: kept }).unwrap(), Reply::Text(t) if t.contains("left-42")));
+    c.call(Request::Attach { session: kept, cols: 60, rows: 20 }).unwrap();
+    assert!(c.typed(kept, b"x").is_ok() && c.call(Request::Stop { session: kept }).is_ok(), "nothing happens");
+    assert!(c.call(Request::Continue { session: kept, cols: 80, rows: 24 }).is_err(), "there is no conversation");
+    assert_eq!(shell(&c, &s.repo), 78, "no number is given twice");
+    c.call(Request::Close { session: kept }).unwrap();
+    assert!(!s.dir.path().join(format!("home/sessions/{kept}.json")).exists());
     s.hub.stop_all();
 }
