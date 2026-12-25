@@ -54,6 +54,25 @@ pub enum Request {
         path: String,
         file: String,
     },
+    /// Commits these files as they are, and nothing else.
+    Commit {
+        path: String,
+        files: Vec<String>,
+        message: String,
+    },
+    /// Sends the branch to where it belongs, or to `origin`.
+    Push {
+        path: String,
+    },
+    /// Opens a pull request for the branch with the `gh` command. The answer is its address. Without a title the commits
+    /// give the text.
+    PullRequest {
+        path: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
     Start {
         cwd: String,
         agent: String,
