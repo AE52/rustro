@@ -2,15 +2,18 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::outbox::Outbox;
-use crate::proto::{SCREEN, SessionInfo, Status, session_frame};
+use crate::proto::{SessionInfo, Status, screen_frame};
 use crate::screen::{Screen, Size};
 use crate::{Error, Result, agents, err, lock, now};
+
+const SILENT_START: Duration = Duration::from_secs(4);
 
 /// Is told when what others see of the session has changed.
 pub type OnChange = Arc<dyn Fn(&SessionInfo) + Send + Sync>;
@@ -20,12 +23,21 @@ struct View {
     clients: Vec<Weak<Outbox>>,
 }
 
+impl View {
+    fn frame(&self, id: u32) -> Vec<u8> {
+        let size = self.screen.size();
+        screen_frame(id, size.cols, size.rows, &self.screen.snapshot())
+    }
+}
+
 pub struct Session {
     info: Mutex<SessionInfo>,
     view: Mutex<View>,
     input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     pid: Option<u32>,
+    /// The agent says itself what it does; its title is not asked any more.
+    reports: AtomicBool,
     on_change: OnChange,
 }
 
@@ -93,6 +105,7 @@ impl Session {
             input: Mutex::new(input),
             master: Mutex::new(pair.master),
             pid: child.process_id(),
+            reports: AtomicBool::new(false),
             on_change,
         });
         let me = session.clone();
@@ -122,12 +135,14 @@ impl Session {
             let _ = self.write(told.answers.as_bytes());
         }
         if told.title.is_some() || told.bell {
+            let guess = !self.reports.load(Ordering::Relaxed);
             self.change(|i| {
-                if told.bell && i.agent != agents::SHELL && i.status == Status::Idle {
+                if guess && told.bell && i.agent != agents::SHELL && i.status == Status::Idle {
                     i.status = Status::Waiting;
                 }
                 if let Some(title) = told.title {
-                    if i.agent != agents::SHELL
+                    if guess
+                        && i.agent != agents::SHELL
                         && let Some(status) = agents::status_of_title(&title)
                     {
                         // An agent that asked for something still waits while its title only says that it does not work.
@@ -151,6 +166,32 @@ impl Session {
         if let Some(info) = now {
             (self.on_change)(&info);
         }
+    }
+
+    /// For an agent that reports by itself. One that has not said anything after a while asks something first, such as
+    /// whether it may trust the folder.
+    pub fn expect_report(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(SILENT_START);
+            if let Some(me) = me.upgrade().filter(|me| !me.reports.load(Ordering::Relaxed)) {
+                me.change(|i| {
+                    if i.status == Status::Idle {
+                        i.status = Status::Waiting;
+                    }
+                });
+            }
+        });
+    }
+
+    /// What the agent says that it does.
+    pub fn report(&self, status: Status) {
+        self.reports.store(true, Ordering::Relaxed);
+        self.change(|i| {
+            if i.status != Status::Ended && status != Status::Ended {
+                i.status = status;
+            }
+        });
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -190,13 +231,13 @@ impl Session {
         let mut v = lock(&self.view);
         v.clients.retain(|c| c.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, client)));
         v.clients.push(Arc::downgrade(client));
-        client.screen(self.info().id, session_frame(SCREEN, self.info().id, &v.screen.snapshot()));
+        client.screen(self.info().id, v.frame(self.info().id));
     }
 
     /// Sends the whole screen again to a client that was behind.
     pub fn resend(&self, client: &Arc<Outbox>) {
         let v = lock(&self.view);
-        client.screen(self.info().id, session_frame(SCREEN, self.info().id, &v.screen.snapshot()));
+        client.screen(self.info().id, v.frame(self.info().id));
     }
 
     pub fn detach(&self, client: &Arc<Outbox>) {
@@ -215,6 +256,10 @@ impl Session {
         if v.screen.size() != size {
             v.screen.resize(size);
             let _ = lock(&self.master).resize(pty_size(size));
+            // The others would go on drawing with the size it had.
+            let id = lock(&self.info).id;
+            let frame = v.frame(id);
+            v.clients.iter().filter_map(Weak::upgrade).for_each(|c| c.screen(id, frame.clone()));
         }
     }
 
