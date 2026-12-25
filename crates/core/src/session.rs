@@ -44,7 +44,8 @@ pub struct Kept {
 
 struct Pty {
     input: Mutex<Box<dyn Write + Send>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// None: the program has ended, and Windows was told to close its terminal.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     pid: Option<u32>,
 }
 
@@ -123,7 +124,7 @@ impl Session {
                 can_continue: false,
             }),
             view: Mutex::new(View { screen: Screen::new(size), clients: vec![] }),
-            pty: Some(Pty { input: Mutex::new(input), master: Mutex::new(pair.master), pid: child.process_id() }),
+            pty: Some(Pty { input: Mutex::new(input), master: Mutex::new(Some(pair.master)), pid: child.process_id() }),
             conversation: Mutex::new(None),
             changed: AtomicBool::new(true),
             reports: AtomicBool::new(false),
@@ -131,10 +132,24 @@ impl Session {
         });
         let me = session.clone();
         std::thread::Builder::new().name(format!("session {id}")).spawn(move || {
+            // On Windows the output does not end with the program, only with the terminal.
+            #[cfg(windows)]
+            let ended = {
+                let me = me.clone();
+                std::thread::spawn(move || {
+                    let code = child.wait().map_or(1, |s| s.exit_code());
+                    std::thread::sleep(Duration::from_millis(100));
+                    drop(me.pty.as_ref().and_then(|p| lock(&p.master).take()));
+                    code
+                })
+            };
             let mut buf = vec![0; 64 << 10];
             while let Ok(n @ 1..) = output.read(&mut buf) {
                 me.printed(&buf[..n]);
             }
+            #[cfg(windows)]
+            let code = ended.join().unwrap_or(1);
+            #[cfg(unix)]
             let code = child.wait().map_or(1, |s| s.exit_code());
             me.change(|i| {
                 i.status = Status::Ended;
@@ -320,7 +335,7 @@ impl Session {
         if v.screen.size() != size {
             v.screen.resize(size);
             if let Some(pty) = &self.pty {
-                let _ = lock(&pty.master).resize(pty_size(size));
+                let _ = lock(&pty.master).as_ref().map(|m| m.resize(pty_size(size)));
             }
             // The others would go on drawing with the size it had.
             let id = lock(&self.info).id;

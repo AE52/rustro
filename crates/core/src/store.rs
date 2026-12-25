@@ -40,7 +40,7 @@ impl Store {
     }
 
     pub fn add(&mut self, path: &str) -> Result<Project> {
-        let top = worktree::top(Path::new(path))?.canonicalize()?;
+        let top = paths::real(worktree::top(Path::new(path))?)?;
         if let Some(e) = self.saved.projects.iter().find(|e| e.path == top) {
             return Ok(project(e));
         }

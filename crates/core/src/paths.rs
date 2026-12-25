@@ -14,12 +14,25 @@ pub fn home() -> PathBuf {
     }
     if cfg!(target_os = "macos") {
         user_home().join("Library/Application Support/Rustro")
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map_or_else(|| user_home().join("AppData/Local"), PathBuf::from).join("Rustro")
     } else {
         std::env::var_os("XDG_STATE_HOME").map_or_else(|| user_home().join(".local/state"), PathBuf::from).join("rustro")
     }
 }
 
-/// Creates a folder that only this user can open. The socket in it is protected by that.
+/// The path without links, written as git writes it.
+pub fn real(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let real = path.as_ref().canonicalize()?;
+    if cfg!(windows) {
+        let text = real.to_string_lossy();
+        return Ok(text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/").into());
+    }
+    Ok(real)
+}
+
+/// Creates a folder that only this user can open. The socket in it is protected by that. On Windows the folders of a user
+/// are closed to other users already.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]

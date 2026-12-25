@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::proto::{Change, Worktree};
-use crate::{Result, err};
+use crate::{Result, err, paths};
 
 const MAX_TEXT: usize = 4 << 20;
 
@@ -79,7 +79,7 @@ pub fn create(project: &Path, root: &Path, name: &str, base: Option<&str>) -> Re
     std::fs::create_dir_all(path.parent().unwrap_or(root))?;
     let at = path.to_string_lossy().into_owned();
     git(project, &["worktree", "add", "--no-track", "-b", &name, "--", &at, commit.trim()])?;
-    Ok(Worktree { path: path.canonicalize()?.to_string_lossy().into_owned(), branch: Some(name), main: false })
+    Ok(Worktree { path: paths::real(&path)?.to_string_lossy().into_owned(), branch: Some(name), main: false })
 }
 
 /// Removes the folder; the branch stays. Work that is not committed is only given up with `force`.
