@@ -345,6 +345,21 @@ impl Root {
                 },
             )))
             .child(Self::button("copy", "ekranı kopyala").on_click(cx.listener(|this, _, _, cx| this.terminal.read(cx).copy_screen(cx))))
+            .when(ended && s.can_continue, |d| {
+                d.child(Self::button("continue", "devam et").text_color(rgb(colors::ACCENT)).on_click(cx.listener(move |this, _, window, cx| {
+                    let request = Request::Continue { session: id, cols: 120, rows: 40 };
+                    this.ask(
+                        request,
+                        |this, reply, window, cx| {
+                            if let Reply::Session(s) = reply {
+                                this.choose(Some(s.id), window, cx);
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                })))
+            })
             .child(Self::button("stop", if ended { "kaldır" } else { "durdur" }).on_click(cx.listener(move |this, _, window, cx| {
                 if ended {
                     this.ask(Request::Close { session: id }, |this, _, window, cx| this.choose(None, window, cx), window, cx);
