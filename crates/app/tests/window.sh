@@ -50,7 +50,6 @@ sleep 2.5; picture 6-committed
 at 835 134; xdotool click 1
 check "the branch is pushed" "$(until_ok '[ "$(git -C $dir/far.git rev-parse main)" = "$(git rev-parse HEAD)" ]')"
 picture 7-pushed
-at 947 19; xdotool click 1
 
 mkdir .rustro; echo 'echo set-up > made-by-setup' > .rustro/setup; git add -A; git commit -qm setup
 at 229 60; xdotool click 1; sleep 0.5; xdotool type --delay 30 'new job'; xdotool key Return
@@ -58,7 +57,7 @@ tree=$RUSTRO_HOME/worktrees/demo/new-job
 check "a worktree is made" "$(until_ok '[ -e $tree/.rustro/setup ]')"
 picture 8-setup
 check "nothing runs unasked" "$([ -e "$tree/made-by-setup" ] && echo no || echo yes)"
-at 370 130; xdotool click 1
+at 351 160; xdotool click 1
 check "the setup runs once approved" "$(until_ok '[ -e $tree/made-by-setup ]')"
 picture 9-setup-ran
 kill -0 $app 2>/dev/null; check "it still runs" "$([ $? = 0 ] && echo yes || echo no)"
