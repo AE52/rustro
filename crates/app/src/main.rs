@@ -381,7 +381,14 @@ fn main() {
             }
         })
         .detach();
-        cx.open_window(options, |window, cx| cx.new(|cx| Root::new(link, woken, window, cx))).expect("the window opens");
+        let opened = cx.open_window(options, |window, cx| cx.new(|cx| Root::new(link, woken, window, cx)));
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("rustro: the window cannot be opened: {e}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

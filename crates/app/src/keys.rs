@@ -79,7 +79,7 @@ pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn key(text: &str) -> Option<String> {
+    fn key(text: &'static str) -> Option<String> {
         bytes(&Keystroke::parse(text).unwrap(), TermMode::NONE).map(|b| String::from_utf8(b).unwrap())
     }
 

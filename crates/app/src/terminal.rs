@@ -221,7 +221,7 @@ impl TerminalView {
         }
     }
 
-    pub fn copy_screen(&self, cx: &mut App) {
+    pub fn copy_screen(&self, cx: &App) {
         if let Some(s) = self.session.and_then(|id| self.link.screen(id)) {
             cx.write_to_clipboard(ClipboardItem::new_string(lock(&s).text()));
         }
@@ -243,7 +243,7 @@ impl Render for TerminalView {
             .bg(rgb(colors::BACK))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.clone().focus(window, cx)))
             .child(canvas(|_, _, _| (), move |bounds, (), window, cx| Self::paint(&view, bounds, window, cx)).size_full())
     }
