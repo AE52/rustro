@@ -1,14 +1,16 @@
 //! What has changed in a worktree since the last commit: the files, and the lines of one of them.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, Entity, Render, SharedString, Task, Window, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, uniform_list};
 use rustro_core::Result;
 use rustro_core::proto::{Change, Reply, Request};
 
-use crate::colors;
+use crate::field::{Done, Field};
 use crate::link::Link;
+use crate::{Root, colors};
 
 /// How often the files are looked at while they are shown.
 const AGAIN: Duration = Duration::from_secs(2);
@@ -74,11 +76,96 @@ pub struct Changes {
     problem: Option<SharedString>,
     /// Looks again and again; ends when it is dropped.
     watching: Option<Task<()>>,
+    /// The files that the next commit leaves out.
+    left_out: HashSet<String>,
+    message: Entity<Field>,
+    _entered: Subscription,
+    busy: bool,
+    /// How the last thing that was asked for went, and whether it went well.
+    told: Option<(bool, SharedString)>,
 }
 
 impl Changes {
-    pub fn new(link: Arc<Link>) -> Self {
-        Changes { link, path: None, files: vec![], file: None, diff: Arc::default(), problem: None, watching: None }
+    pub fn new(link: Arc<Link>, cx: &mut Context<Self>) -> Self {
+        let message = cx.new(|cx| Field::new("commit mesajı", cx));
+        let entered = cx.subscribe(&message, |this, _, done: &Done, cx| {
+            if let Done::Entered(_) = done {
+                this.commit(cx);
+            }
+        });
+        Changes {
+            link,
+            path: None,
+            files: vec![],
+            file: None,
+            diff: Arc::default(),
+            problem: None,
+            watching: None,
+            left_out: HashSet::new(),
+            message,
+            _entered: entered,
+            busy: false,
+            told: None,
+        }
+    }
+
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        let message = self.message.read(cx).text().to_owned();
+        let files: Vec<_> = self.files.iter().map(|f| f.path.clone()).filter(|f| !self.left_out.contains(f)).collect();
+        let Some(path) = self.path.clone() else { return };
+        if message.is_empty() || files.is_empty() {
+            self.told = Some((false, if files.is_empty() { "Hiç dosya seçili değil" } else { "Önce mesajı yaz" }.into()));
+            return cx.notify();
+        }
+        self.run(vec![Request::Commit { path, files, message }], "Commit yapıldı", cx);
+    }
+
+    fn push(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.path.clone() {
+            self.run(vec![Request::Push { path }], "Gönderildi", cx);
+        }
+    }
+
+    fn pull_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.path.clone() {
+            let open = Request::PullRequest { path: path.clone(), title: String::new(), body: String::new() };
+            self.run(vec![Request::Push { path }, open], "PR açıldı", cx);
+        }
+    }
+
+    /// One thing after the other, until one goes wrong.
+    fn run(&mut self, requests: Vec<Request>, done: &'static str, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        (self.busy, self.told) = (true, None);
+        let (link, path, commits) = (self.link.clone(), self.path.clone(), matches!(requests[..], [Request::Commit { .. }]));
+        let answer =
+            cx.background_executor().spawn(async move { requests.into_iter().try_fold(Reply::Done, |_, request| link.client.call(request)) });
+        cx.spawn(async move |this, cx| {
+            let answer: Result<Reply> = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                // Another worktree may be shown by now.
+                if this.path != path {
+                    return;
+                }
+                this.busy = false;
+                this.told = Some(match &answer {
+                    Ok(_) => (true, done.into()),
+                    Err(e) => (false, e.0.clone().into()),
+                });
+                if commits && answer.is_ok() {
+                    this.message.update(cx, |m, cx| m.clear(cx));
+                    this.watch(cx);
+                }
+                if let Ok(Reply::Text(address)) = answer {
+                    cx.open_url(&address);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Shows a worktree and keeps up with it; None: rests.
@@ -86,7 +173,7 @@ impl Changes {
         if self.path == path {
             return;
         }
-        *self = Changes { path, ..Changes::new(self.link.clone()) };
+        *self = Changes { path, ..Changes::new(self.link.clone(), cx) };
         if self.path.is_some() {
             self.watch(cx);
         }
@@ -175,6 +262,8 @@ impl Render for Changes {
         let files = self.files.iter().enumerate().map(|(i, change)| {
             let (text, color) = state(change);
             let (file, me) = (change.path.clone(), me.clone());
+            let (of_mark, mark) = (me.clone(), change.path.clone());
+            let taken = !self.left_out.contains(&change.path);
             div()
                 .id(("file", i))
                 .flex()
@@ -187,6 +276,25 @@ impl Render for Changes {
                 .when(self.file.as_ref() == Some(&change.path), |d| d.bg(rgb(colors::RAISED)))
                 .hover(|d| d.bg(rgb(colors::RAISED)))
                 .on_click(move |_, _, cx| me.update(cx, |this, cx| this.choose(file.clone(), cx)))
+                .child(
+                    div()
+                        .id(("take", i))
+                        .flex_none()
+                        .size(px(14.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if taken { colors::ACCENT } else { colors::FAINT }))
+                        .when(taken, |d| d.bg(rgb(colors::ACCENT)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            of_mark.update(cx, |this, cx| {
+                                if !this.left_out.remove(&mark) {
+                                    this.left_out.insert(mark.clone());
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
                 .child(div().flex_1().min_w_0().truncate().child(change.path.clone()))
                 .child(div().flex_none().text_xs().text_color(rgb(color)).child(text))
         });
@@ -203,6 +311,37 @@ impl Render for Changes {
             ))
             .children(self.problem.clone().map(|p| div().flex_none().p_3().text_color(rgb(colors::WAITING)).child(p)))
             .child(div().id("files").flex_none().max_h(px(240.)).overflow_y_scroll().p_2().children(files))
+            .when(self.path.is_some(), |d| {
+                let button = |id, text| Root::button(id, text).bg(rgb(colors::RAISED)).when(self.busy, |b| b.opacity(0.5));
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgb(colors::LINE))
+                        .when(!self.files.is_empty(), |d| d.child(self.message.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!self.files.is_empty(), |d| {
+                                    d.child(button("commit", "commit").on_click(cx.listener(|this, _, _, cx| this.commit(cx))))
+                                })
+                                .child(button("push", "gönder").on_click(cx.listener(|this, _, _, cx| this.push(cx))))
+                                .child(button("pull request", "PR aç").on_click(cx.listener(|this, _, _, cx| this.pull_request(cx))))
+                                .when(self.busy, |d| d.child(div().text_xs().text_color(rgb(colors::FAINT)).child("çalışıyor…"))),
+                        )
+                        .children(
+                            self.told
+                                .clone()
+                                .map(|(well, text)| div().text_xs().text_color(rgb(if well { colors::DONE } else { colors::WAITING })).child(text)),
+                        ),
+                )
+            })
             .when(!diff.is_empty(), |d| {
                 d.child(
                     div()

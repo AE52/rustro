@@ -118,7 +118,7 @@ impl Root {
         let first = lock(&link.state).sessions.iter().rev().find(|s| s.status != Status::Ended).map(|s| s.id);
         terminal.update(cx, |t, _| t.session = first);
         terminal.focus_handle(cx).focus(window, cx);
-        let changes = cx.new(|_| Changes::new(link.clone()));
+        let changes = cx.new(|cx| Changes::new(link.clone(), cx));
         let known = lock(&link.state).sessions.iter().map(|s| (s.id, s.status)).collect();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
@@ -239,7 +239,7 @@ impl Root {
         cx.notify();
     }
 
-    fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    pub fn button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id.into())
             .flex_none()
