@@ -15,6 +15,7 @@ use crate::outbox::{Next, Outbox};
 use crate::proto::{self, Call, Event, FromServer, Remote, Reply, Request, State, Status};
 use crate::screen::Size;
 use crate::session::{OnChange, Session};
+use crate::setup::{self, Approved};
 use crate::store::Store;
 use crate::{Error, Result, agents, err, lock, paths, worktree};
 
@@ -40,11 +41,13 @@ fn needs(request: &Request) -> Access {
         | Request::Watch
         | Request::Changes { .. }
         | Request::Diff { .. }
+        | Request::Setup { .. }
         | Request::Attach { .. }
         | Request::Detach { .. } => Access::Look,
         Request::Resize { .. } | Request::Rename { .. } => Access::Talk,
         Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
+        | Request::RunSetup { .. }
         | Request::Commit { .. }
         | Request::Push { .. }
         | Request::PullRequest { .. }
@@ -64,6 +67,8 @@ fn needs(request: &Request) -> Access {
     }
 }
 
+/// What a session is called that runs the repository's own commands.
+const SETUP: &str = "setup";
 const MAX_SESSIONS: usize = 200;
 const KEEP_EVERY: Duration = Duration::from_secs(5);
 
@@ -72,6 +77,7 @@ pub type Switch = Box<dyn Fn(Option<&Remote>) -> Result<()> + Send + Sync>;
 
 pub struct Hub {
     pub devices: Arc<Devices>,
+    approved: Approved,
     remote_file: PathBuf,
     hook: Option<PathBuf>,
     kept: PathBuf,
@@ -92,6 +98,7 @@ impl Hub {
         let worktrees = if std::env::var_os("RUSTRO_HOME").is_some() { home.join("worktrees") } else { paths::user_home().join("rustro") };
         Ok(Arc::new(Hub {
             devices: Arc::new(Devices::open(home)?),
+            approved: Approved::open(home)?,
             remote_file: home.join("remote.json"),
             remote: OnceLock::new(),
             hook: None,
@@ -132,6 +139,13 @@ impl Hub {
 
     fn session(&self, id: u32) -> Result<Arc<Session>> {
         lock(&self.sessions).get(&id).cloned().map_or_else(|| err("there is no such session"), Ok)
+    }
+
+    /// The folder of the project that a worktree belongs to.
+    fn project_of(&self, path: &str) -> Result<PathBuf> {
+        let projects = lock(&self.store).projects();
+        let of = projects.into_iter().find(|p| p.worktrees.iter().any(|w| w.path == path));
+        of.map_or_else(|| err("this folder is not in a project"), |p| Ok(p.path.into()))
     }
 
     /// Only folders of projects can be looked at or worked in, whoever asks.
@@ -297,6 +311,14 @@ impl Hub {
                 let path = lock(&self.store).path(&project)?;
                 let made = worktree::create(&path, &self.worktrees, &name, base.as_deref())?;
                 self.tell_projects();
+                // The worktree is there, whatever becomes of this.
+                let folder = PathBuf::from(&made.path);
+                if let Ok(Some(text)) = setup::read(&folder)
+                    && self.approved.has(&path, &text)
+                    && let Err(e) = self.launch(folder, SETUP, Some(setup::command(&text)), Size::new(120, 40), None)
+                {
+                    eprintln!("rustro: the setup of {} did not start: {e}", made.path);
+                }
                 Reply::Worktree(made)
             }
             Request::RemoveWorktree { project, path, force } => {
@@ -313,6 +335,18 @@ impl Hub {
             }
             Request::Changes { path } => Reply::Changes(worktree::changes(&self.known(&path)?)?),
             Request::Diff { path, file } => Reply::Text(worktree::diff(&self.known(&path)?, &file)?),
+            Request::Setup { path } => {
+                let project = self.project_of(&path)?;
+                Reply::Setup(setup::read(Path::new(&path))?.map(|text| proto::Setup { approved: self.approved.has(&project, &text), text }))
+            }
+            Request::RunSetup { path, text, cols, rows } => {
+                let project = self.project_of(&path)?;
+                if setup::read(Path::new(&path))?.as_ref() != Some(&text) {
+                    return err("the file has changed since it was shown");
+                }
+                self.approved.add(&project, &text)?;
+                self.launch(path.into(), SETUP, Some(setup::command(&text)), Size::new(cols, rows), None)?
+            }
             Request::Commit { path, files, message } => {
                 worktree::commit(&self.known(&path)?, &files, &message)?;
                 Reply::Done

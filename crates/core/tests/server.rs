@@ -367,3 +367,47 @@ fn chosen_files_are_committed_and_pushed() {
     assert!(talk.call(Request::Push { path: w.path.clone() }).is_err());
     assert!(c.call(Request::Commit { path: "/".into(), files: vec!["x".into()], message: "x".into() }).is_err());
 }
+
+#[test]
+fn the_setup_of_a_repository_waits_for_approval() {
+    let s = setup();
+    let write = |text: &str| {
+        std::fs::create_dir_all(Path::new(&s.repo).join(".rustro")).unwrap();
+        std::fs::write(Path::new(&s.repo).join(".rustro/setup"), text).unwrap();
+        git(Path::new(&s.repo), &["add", "."]);
+        git(Path::new(&s.repo), &["commit", "-qm", "setup"]);
+    };
+    write("echo done > made\nfalse\necho no > not-made\n");
+    let (c, incoming) = join(&s, Access::Owner);
+    let Reply::Project(p) = c.call(Request::AddProject { path: s.repo.clone() }).unwrap() else { panic!() };
+    let new = |name: &str| match c.call(Request::CreateWorktree { project: p.id.clone(), name: name.into(), base: None }).unwrap() {
+        Reply::Worktree(w) => w.path,
+        other => panic!("{other:?}"),
+    };
+    let asked = |path: &str| match c.call(Request::Setup { path: path.into() }).unwrap() {
+        Reply::Setup(Some(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    let run = |path: &str, text: &str| c.call(Request::RunSetup { path: path.into(), text: text.into(), cols: 80, rows: 24 });
+    let sessions = || match c.call(Request::Watch).unwrap() {
+        Reply::State(s) => s.sessions,
+        other => panic!("{other:?}"),
+    };
+    let one = new("one");
+    let shown = asked(&one);
+    assert!(!shown.approved && sessions().is_empty(), "nothing runs by itself");
+    assert!(run(&one, "echo something else").is_err());
+    let Reply::Session(i) = run(&one, &shown.text).unwrap() else { panic!() };
+    assert_ne!(until_ended(&incoming, i.id).exit_code, Some(0), "the second command goes wrong");
+    assert!(Path::new(&one).join("made").exists() && !Path::new(&one).join("not-made").exists());
+
+    let two = new("two");
+    let [_, again] = &sessions()[..] else { panic!("it runs by itself now") };
+    assert_eq!((again.agent.as_str(), &again.cwd), ("setup", &two));
+    write("echo changed > made\n");
+    let three = new("three");
+    assert!(!asked(&three).approved && sessions().len() == 2, "a changed file is asked about again");
+    let (talk, _in) = join(&s, Access::Talk);
+    assert!(talk.call(Request::RunSetup { path: three.clone(), text: asked(&three).text, cols: 80, rows: 24 }).is_err());
+    s.hub.stop_all();
+}
