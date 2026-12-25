@@ -7,14 +7,16 @@ mod keys;
 mod link;
 mod terminal;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, MouseButton, PathPromptOptions, Render, SharedString, Subscription, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, Entity, Focusable, MouseButton, PathPromptOptions, Render, SharedString, Subscription, SystemNotification,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
+use rustro_core::agents::SHELL;
 use rustro_core::proto::{Project, Reply, Request, SessionInfo, State, Status, Worktree};
 use rustro_core::{Result, lock};
 
@@ -33,6 +35,10 @@ struct Root {
     /// The worktree whose agents to choose from are shown.
     choosing: Option<String>,
     problem: Option<SharedString>,
+    /// What each session was doing when it was looked at last.
+    known: HashMap<u32, Status>,
+    window_active: bool,
+    _activation: Subscription,
 }
 
 fn status_color(status: Status) -> u32 {
@@ -58,13 +64,48 @@ fn session_name(s: &SessionInfo) -> String {
     [s.name.as_str(), title, s.agent.as_str()].into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_owned()
 }
 
+/// What is worth a notification when a session goes from one state to another.
+fn news(before: Status, now: Status) -> Option<&'static str> {
+    match (before, now) {
+        (Status::Waiting, Status::Waiting) => None,
+        (_, Status::Waiting) => Some("Seni bekliyor"),
+        (Status::Working, Status::Idle) => Some("İşini bitirdi"),
+        _ => None,
+    }
+}
+
+fn notification_tag(session: u32) -> String {
+    format!("session-{session}")
+}
+
 impl Root {
+    /// Tells of agents that need the user, except for the session that is being looked at.
+    fn tell_news(&mut self, cx: &mut Context<Self>) {
+        let sessions = lock(&self.link.state).sessions.clone();
+        let looked_at = self.terminal.read(cx).session.filter(|_| self.window_active);
+        self.known.retain(|id, _| sessions.iter().any(|s| s.id == *id));
+        for s in sessions.iter().filter(|s| s.agent != SHELL) {
+            let before = self.known.insert(s.id, s.status);
+            if let Some(body) = before.and_then(|b| news(b, s.status))
+                && looked_at != Some(s.id)
+            {
+                cx.show_system_notification(SystemNotification {
+                    tag: notification_tag(s.id).into(),
+                    title: session_name(s).into(),
+                    body: body.into(),
+                    actions: vec![],
+                });
+            }
+        }
+    }
+
     fn new(link: Arc<Link>, mut woken: futures::channel::mpsc::UnboundedReceiver<()>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal = cx.new(|cx| TerminalView::new(link.clone(), window, cx));
         cx.spawn(async move |this, cx| {
             while woken.next().await.is_some() {
                 let shown = this.update(cx, |this, cx| {
                     this.link.looked();
+                    this.tell_news(cx);
                     this.terminal.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 });
@@ -78,10 +119,41 @@ impl Root {
         terminal.update(cx, |t, _| t.session = first);
         terminal.focus_handle(cx).focus(window, cx);
         let changes = cx.new(|_| Changes::new(link.clone()));
-        Root { changes, showing_changes: false, link, terminal, naming: None, choosing: None, problem: None }
+        let known = lock(&link.state).sessions.iter().map(|s| (s.id, s.status)).collect();
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if let Some(id) = this.terminal.read(cx).session.filter(|_| this.window_active) {
+                cx.dismiss_system_notification(&notification_tag(id)).detach();
+            }
+        });
+        let root = cx.weak_entity();
+        let handle = window.window_handle();
+        cx.on_system_notification_response(move |response, cx| {
+            let Some(id) = response.tag.strip_prefix("session-").and_then(|id| id.parse().ok()) else { return };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |this, cx| this.choose(Some(id), window, cx));
+                window.activate_window();
+            });
+            cx.activate(true);
+        });
+        Root {
+            known,
+            window_active: window.is_window_active(),
+            _activation: activation,
+            changes,
+            showing_changes: false,
+            link,
+            terminal,
+            naming: None,
+            choosing: None,
+            problem: None,
+        }
     }
 
     fn choose(&mut self, session: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = session {
+            cx.dismiss_system_notification(&notification_tag(id)).detach();
+        }
         self.terminal.update(cx, |t, cx| {
             t.session = session;
             cx.notify();
@@ -381,6 +453,7 @@ fn main() {
         }
     };
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_app_identity("io.github.ae52.rustro", "Rustro");
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -409,4 +482,20 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_needs_the_user_is_news() {
+        assert!(news(Status::Working, Status::Waiting).is_some() && news(Status::Idle, Status::Waiting).is_some());
+        assert!(news(Status::Working, Status::Idle).is_some());
+        for (before, now) in
+            [(Status::Waiting, Status::Waiting), (Status::Waiting, Status::Idle), (Status::Idle, Status::Working), (Status::Working, Status::Ended)]
+        {
+            assert_eq!(news(before, now), None);
+        }
+    }
 }
