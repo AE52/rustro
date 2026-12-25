@@ -1,19 +1,19 @@
 //! Draws a session's screen and takes what is typed.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta, ScrollEvent, StrikethroughStyle, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, StrikethroughStyle,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb, size,
 };
 use rustro_core::alacritty_terminal::grid::Dimensions;
-use rustro_core::alacritty_terminal::index::{Column, Line};
+use rustro_core::alacritty_terminal::index::{Column, Line, Point as GridPoint};
 use rustro_core::alacritty_terminal::term::TermMode;
 use rustro_core::alacritty_terminal::term::cell::Flags;
 use rustro_core::lock;
-use rustro_core::screen::Size;
+use rustro_core::screen::{Screen, Size};
 
 use crate::link::Link;
 use crate::{colors, keys};
@@ -36,6 +36,17 @@ pub struct TerminalView {
     marked: String,
     cell: gpui::Size<Pixels>,
     scrolled: f32,
+    /// Where the text was drawn last.
+    bounds: Bounds<Pixels>,
+    pressed: Pressed,
+}
+
+/// Who gets the movements of the mouse until its button is up again.
+#[derive(Clone, Copy, PartialEq)]
+enum Pressed {
+    No,
+    Selecting,
+    Program,
 }
 
 /// Cells next to each other that look the same.
@@ -57,12 +68,16 @@ fn picture(term: &rustro_core::alacritty_terminal::Term<rustro_core::screen::Ear
     let offset = grid.display_offset() as i32;
     let mut out = Picture { backs: vec![], pieces: vec![], cursor: None };
     let base = font(FAMILY);
+    let selected = term.selection.as_ref().and_then(|s| s.to_range(term));
     for row in 0..grid.screen_lines() {
         let line = &grid[Line(row as i32 - offset)];
         let mut open: Option<Piece> = None;
         for column in 0..grid.columns() {
             let cell = &line[Column(column)];
-            let (front, back) = colors::of_cell(cell.fg, cell.bg, cell.flags);
+            let (front, mut back) = colors::of_cell(cell.fg, cell.bg, cell.flags);
+            if selected.is_some_and(|s| s.contains(GridPoint::new(Line(row as i32 - offset), Column(column)))) {
+                back = Some(rgb(colors::SELECTED).into());
+            }
             if let Some(back) = back {
                 match out.backs.last_mut() {
                     Some((r, _, end, color)) if *r == row && *end == column && *color == back => *end += 1,
@@ -116,7 +131,83 @@ impl TerminalView {
         let text = window.text_system();
         let id = text.resolve_font(&font(FAMILY));
         let width = text.advance(id, FONT_SIZE, 'm').map_or(px(8.), |s| s.width);
-        TerminalView { link, session: None, focus: cx.focus_handle(), marked: String::new(), cell: size(width, LINE_HEIGHT), scrolled: 0. }
+        TerminalView {
+            link,
+            session: None,
+            focus: cx.focus_handle(),
+            marked: String::new(),
+            cell: size(width, LINE_HEIGHT),
+            scrolled: 0.,
+            bounds: Bounds::default(),
+            pressed: Pressed::No,
+        }
+    }
+
+    fn screen(&self) -> Option<Arc<Mutex<Screen>>> {
+        self.link.screen(self.session?)
+    }
+
+    /// The row and column under the mouse, and whether it is in the right half of the cell.
+    fn cell_at(&self, at: Point<Pixels>) -> (usize, usize, bool) {
+        let column = ((at.x - self.bounds.origin.x) / self.cell.width).max(0.);
+        let row = ((at.y - self.bounds.origin.y) / self.cell.height).max(0.);
+        (row as usize, column as usize, column.fract() >= 0.5)
+    }
+
+    /// Tells a program that uses the mouse about it. False: it does not.
+    fn tell_mouse(&self, code: u8, at: Point<Pixels>, up: bool) -> bool {
+        let mode = self.mode();
+        let Some(id) = self.session.filter(|_| mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE)) else { return false };
+        let (row, column, _) = self.cell_at(at);
+        let end = if up { 'm' } else { 'M' };
+        let _ = self.link.client.typed(id, format!("\x1b[<{code};{};{}{end}", column + 1, row + 1).as_bytes());
+        true
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.clone().focus(window, cx);
+        if let Some(id) = self.session {
+            self.link.claim(id);
+        }
+        let Some(screen) = self.screen() else { return };
+        // Shift selects also where a program uses the mouse itself.
+        self.pressed = if !event.modifiers.shift && self.tell_mouse(0, event.position, false) {
+            lock(&screen).unselect();
+            Pressed::Program
+        } else {
+            let (row, column, right) = self.cell_at(event.position);
+            lock(&screen).select(row, column, right, event.click_count);
+            Pressed::Selecting
+        };
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // The button may have come up outside of the window.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.pressed = Pressed::No;
+        }
+        match self.pressed {
+            Pressed::No => {}
+            Pressed::Selecting => {
+                let (row, column, right) = self.cell_at(event.position);
+                if let Some(screen) = self.screen() {
+                    lock(&screen).select_to(row, column, right);
+                }
+                cx.notify();
+            }
+            Pressed::Program => {
+                if self.mode().intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                    self.tell_mouse(32, event.position, false);
+                }
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if std::mem::replace(&mut self.pressed, Pressed::No) == Pressed::Program {
+            self.tell_mouse(0, event.position, true);
+        }
     }
 
     fn mode(&self) -> TermMode {
@@ -127,7 +218,9 @@ impl TerminalView {
         let Some(id) = self.session else { return };
         self.link.claim(id);
         if let Some(s) = self.link.screen(id) {
-            lock(&s).scroll_to_end();
+            let mut s = lock(&s);
+            s.scroll_to_end();
+            s.unselect();
         }
         let _ = self.link.client.typed(id, data);
         cx.notify();
@@ -138,6 +231,12 @@ impl TerminalView {
         if key.modifiers.platform && key.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                 self.paste_text(&text, cx);
+            }
+            return cx.stop_propagation();
+        }
+        if key.modifiers.platform && key.key == "c" {
+            if let Some(text) = self.screen().and_then(|s| lock(&s).selected()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             return cx.stop_propagation();
         }
@@ -185,6 +284,8 @@ impl TerminalView {
             (v.link.clone(), v.session, v.cell, v.focus.clone(), v.marked.clone())
         };
         window.handle_input(&focus, ElementInputHandler::new(bounds, view.clone()), cx);
+        // Not a change that has to be drawn.
+        view.update(cx, |v, _| v.bounds = bounds);
         let Some(id) = session else { return };
         link.show(id, Size::new((bounds.size.width / cell.width) as u16, (bounds.size.height / cell.height) as u16));
         let Some(screen) = link.screen(id) else { return };
@@ -245,15 +346,11 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_scroll(cx.listener(Self::scroll))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if let Some(id) = this.session {
-                        this.link.claim(id);
-                    }
-                    this.focus.clone().focus(window, cx)
-                }),
-            )
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .child(canvas(|_, _, _| (), move |bounds, (), window, cx| Self::paint(&view, bounds, window, cx)).size_full())
     }
 }
