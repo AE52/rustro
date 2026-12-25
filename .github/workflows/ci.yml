@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -30,7 +30,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
+      - if: runner.os != 'Windows'
+        run: cargo fmt --all --check
       - run: cargo clippy -p rustro-core -p rustro-remote -p rustro --all-targets --locked
       - run: cargo test -p rustro-core -p rustro-remote -p rustro --locked
 
@@ -56,11 +57,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         run: [clippy, test]
         # Few macOS machines are given at a time.
         exclude:
           - os: macos-latest
+            run: clippy
+          - os: windows-latest
             run: clippy
         include:
           - run: clippy

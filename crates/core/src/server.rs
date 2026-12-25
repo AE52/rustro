@@ -502,12 +502,10 @@ impl Hub {
     }
 }
 
-#[cfg(unix)]
-pub use local::{listen, socket};
+pub use here::{listen, socket};
 
-#[cfg(unix)]
-mod local {
-    use std::os::unix::net::{UnixListener, UnixStream};
+mod here {
+    use crate::local::{UnixListener, UnixStream};
 
     use super::*;
 

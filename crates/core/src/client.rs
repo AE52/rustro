@@ -76,9 +76,8 @@ impl Client {
         Ok((client, incoming))
     }
 
-    #[cfg(unix)]
     pub fn local(home: &std::path::Path) -> Result<(Self, Receiver<Incoming>)> {
-        let stream = std::os::unix::net::UnixStream::connect(crate::server::socket(home))?;
+        let stream = crate::local::UnixStream::connect(crate::server::socket(home))?;
         Client::new(stream.try_clone()?, stream)
     }
 

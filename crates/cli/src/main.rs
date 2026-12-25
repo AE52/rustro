@@ -77,7 +77,7 @@ fn run(args: &[&str], json: bool) -> Result<()> {
             ask(Request::RemoveWorktree { project: (*project).into(), path: (*path).into(), force: !force.is_empty() })?
         }
         ["start", cwd, agent, prompt @ ..] => {
-            let cwd = std::fs::canonicalize(cwd)?.to_string_lossy().into_owned();
+            let cwd = paths::real(cwd)?.to_string_lossy().into_owned();
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             ask(Request::Start { cwd, agent: (*agent).into(), prompt, cols: 120, rows: 40 })?
         }
@@ -98,8 +98,8 @@ fn run(args: &[&str], json: bool) -> Result<()> {
         ["show", session] => ask(Request::Read { session: number(session)? })?,
         ["continue", session] => ask(Request::Continue { session: number(session)?, cols: 120, rows: 40 })?,
         ["stop", session] => ask(Request::Stop { session: number(session)? })?,
-        ["setup", path] => ask(Request::Setup { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
-        ["changes", path] => ask(Request::Changes { path: std::fs::canonicalize(path)?.to_string_lossy().into_owned() })?,
+        ["setup", path] => ask(Request::Setup { path: paths::real(path)?.to_string_lossy().into_owned() })?,
+        ["changes", path] => ask(Request::Changes { path: paths::real(path)?.to_string_lossy().into_owned() })?,
         ["remote"] => ask(Request::GetRemote)?,
         ["remote", "off"] => ask(Request::SetRemote { remote: None })?,
         ["remote", "on", rest @ ..] => {

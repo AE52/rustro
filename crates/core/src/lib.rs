@@ -4,6 +4,14 @@
 /// The terminal that `screen` is made of, for those that draw it.
 pub use alacritty_terminal;
 
+/// Sockets that are files. Windows has them, too, but Rust's own library does not offer them there.
+pub mod local {
+    #[cfg(unix)]
+    pub use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(windows)]
+    pub use uds_windows::{UnixListener, UnixStream};
+}
+
 pub mod agents;
 pub mod client;
 pub mod devices;
