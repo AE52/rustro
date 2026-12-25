@@ -54,6 +54,36 @@ pub enum Request {
         path: String,
         file: String,
     },
+    /// What the repository wants to be run in a new worktree. It runs by itself once this text was approved.
+    Setup {
+        path: String,
+    },
+    /// Approves the text and runs it, if it is still the one in the file.
+    RunSetup {
+        path: String,
+        text: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Commits these files as they are, and nothing else.
+    Commit {
+        path: String,
+        files: Vec<String>,
+        message: String,
+    },
+    /// Sends the branch to where it belongs, or to `origin`.
+    Push {
+        path: String,
+    },
+    /// Opens a pull request for the branch with the `gh` command. The answer is its address. Without a title the commits
+    /// give the text.
+    PullRequest {
+        path: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
     Start {
         cwd: String,
         agent: String,
@@ -82,6 +112,12 @@ pub enum Request {
     Stop {
         session: u32,
     },
+    /// Goes on with the conversation of a session that has ended, in a new session that takes its place.
+    Continue {
+        session: u32,
+        cols: u16,
+        rows: u16,
+    },
     /// The text on the screen of a session.
     Read {
         session: u32,
@@ -90,6 +126,9 @@ pub enum Request {
     Report {
         session: u32,
         status: Status,
+        /// The agent's own name for the conversation, once there is something in it.
+        #[serde(default)]
+        conversation: Option<String>,
     },
     /// Forgets a session that has ended.
     Close {
@@ -130,6 +169,7 @@ pub enum Reply {
     Changes(Vec<Change>),
     Devices(Vec<Device>),
     Remote(Option<Remote>),
+    Setup(Option<Setup>),
     Text(String),
     Error(String),
 }
@@ -209,6 +249,15 @@ pub struct SessionInfo {
     pub status: Status,
     pub created: u64,
     pub exit_code: Option<u32>,
+    /// Its conversation can be gone on with after it has ended.
+    #[serde(default)]
+    pub can_continue: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    pub text: String,
+    pub approved: bool,
 }
 
 pub fn frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {

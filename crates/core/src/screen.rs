@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Config, TermMode};
+use alacritty_terminal::term::{Config, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, Processor, Rgb};
 
 use crate::lock;
@@ -117,6 +118,39 @@ impl Screen {
 
     pub fn scroll_to_end(&mut self) {
         self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Begins to select at a cell of what is shown: 1 click for characters, 2 for a word, 3 for a line. `right`: the click
+    /// was in the right half of the cell.
+    pub fn select(&mut self, row: usize, column: usize, right: bool, clicks: usize) {
+        let kind = match clicks {
+            0 | 1 => SelectionType::Simple,
+            2 => SelectionType::Semantic,
+            _ => SelectionType::Lines,
+        };
+        let (at, side) = self.shown(row, column, right);
+        self.term.selection = Some(Selection::new(kind, at, side));
+    }
+
+    pub fn select_to(&mut self, row: usize, column: usize, right: bool) {
+        let (at, side) = self.shown(row, column, right);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(at, side);
+        }
+    }
+
+    pub fn unselect(&mut self) {
+        self.term.selection = None;
+    }
+
+    pub fn selected(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    fn shown(&self, row: usize, column: usize, right: bool) -> (Point, Side) {
+        let grid = self.term.grid();
+        let at = Point::new(row.min(grid.screen_lines() - 1), Column(column.min(grid.columns() - 1)));
+        (viewport_to_point(grid.display_offset(), at), if right { Side::Right } else { Side::Left })
     }
 
     /// The text of the screen without colors.
@@ -304,5 +338,35 @@ mod tests {
     fn sizes_have_limits() {
         assert_eq!(Size::new(0, 0), Size { cols: 2, rows: 1 });
         assert_eq!(Size::new(u16::MAX, u16::MAX), Size { cols: 1000, rows: 500 });
+    }
+
+    #[test]
+    fn text_is_selected_by_characters_words_and_lines() {
+        let mut s = Screen::new(Size::new(20, 5));
+        s.feed("one two-three four\r\na line that is longer than the screen\r\nend".as_bytes());
+        s.select(0, 0, false, 1);
+        assert_eq!(s.selected(), None, "a click alone selects nothing");
+        s.select_to(0, 2, true);
+        assert_eq!(s.selected().as_deref(), Some("one"));
+        s.select(0, 15, false, 2);
+        assert_eq!(s.selected().as_deref(), Some("four"));
+        s.select(2, 3, false, 3);
+        assert_eq!(s.selected().as_deref().map(str::trim_end), Some("a line that is longer than the screen"), "a wrapped line is one line");
+        s.select(0, 14, false, 1);
+        s.select_to(99, 99, true);
+        assert!(s.selected().is_some_and(|t| t.starts_with("four\n") && t.contains("end")));
+        s.unselect();
+        assert_eq!(s.selected(), None);
+    }
+
+    #[test]
+    fn what_was_scrolled_away_can_be_selected() {
+        let mut s = Screen::new(Size::new(20, 5));
+        s.feed((0..30).map(|i| format!("line {i}\r\n")).collect::<String>().as_bytes());
+        s.scroll(10);
+        s.select(0, 0, false, 3);
+        let first = s.selected().unwrap();
+        s.scroll_to_end();
+        assert_eq!(s.selected(), Some(first), "it stays on its text");
     }
 }

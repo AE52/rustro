@@ -29,6 +29,16 @@ impl Field {
         Field { focus: cx.focus_handle(), hint: hint.into(), text: String::new(), marked: String::new() }
     }
 
+    pub fn text(&self) -> &str {
+        self.text.trim()
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.text.clear();
+        self.marked.clear();
+        cx.notify();
+    }
+
     fn add(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked.clear();
         self.text.extend(text.chars().filter(|c| !c.is_control()));
@@ -64,8 +74,9 @@ impl Focusable for Field {
 }
 
 impl Render for Field {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (view, focus) = (cx.entity(), self.focus.clone());
+        let focused = self.focus.is_focused(window);
         let empty = self.text.is_empty() && self.marked.is_empty();
         div()
             .relative()
@@ -76,15 +87,16 @@ impl Render for Field {
             .rounded_sm()
             .bg(rgb(colors::BACK))
             .border_1()
-            .border_color(rgb(colors::ACCENT))
+            .border_color(rgb(if focused { colors::ACCENT } else { colors::LINE }))
+            .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(if empty {
-                div().text_color(rgb(colors::FAINT)).child(self.hint.clone())
+                div().whitespace_nowrap().text_color(rgb(colors::FAINT)).child(self.hint.clone())
             } else {
-                div().child(format!("{}{}", self.text, self.marked))
+                div().whitespace_nowrap().child(format!("{}{}", self.text, self.marked))
             })
-            .child(div().w(px(1.)).h(px(14.)).bg(rgb(colors::ACCENT)))
+            .when(focused, |d| d.child(div().flex_none().w(px(1.)).h(px(14.)).bg(rgb(colors::ACCENT))))
             .child(
                 canvas(
                     |_, _, _| (),

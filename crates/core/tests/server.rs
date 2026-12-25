@@ -276,7 +276,7 @@ fn an_agent_that_reports_is_believed() {
     c.call(Request::Watch).unwrap();
     let id = shell(&c, &s.repo);
     for status in [Status::Working, Status::Waiting, Status::Idle] {
-        c.call(Request::Report { session: id, status }).unwrap();
+        c.call(Request::Report { session: id, status, conversation: None }).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             match incoming.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the report is passed on") {
@@ -286,6 +286,128 @@ fn an_agent_that_reports_is_believed() {
         }
     }
     let (full, _in) = join(&s, Access::Full);
-    assert!(full.call(Request::Report { session: id, status: Status::Working }).is_err(), "only from this machine");
+    assert!(full.call(Request::Report { session: id, status: Status::Working, conversation: None }).is_err(), "only from this machine");
+    s.hub.stop_all();
+}
+
+#[test]
+fn sessions_are_listed_again_after_a_restart() {
+    let mut s = setup();
+    s.hub.restore().unwrap();
+    let (c, incoming) = join(&s, Access::Owner);
+    c.call(Request::AddProject { path: s.repo.clone() }).unwrap();
+    let (kept, closed) = (shell(&c, &s.repo), shell(&c, &s.repo));
+    c.call(Request::Rename { session: kept, name: "mine".into() }).unwrap();
+    c.call(Request::Attach { session: kept, cols: 90, rows: 20 }).unwrap();
+    c.typed(kept, b"echo left-$((40+2))\r").unwrap();
+    until(&incoming, &mut Screen::new(Size::new(90, 20)), kept, "left-42");
+    c.call(Request::Report { session: kept, status: Status::Idle, conversation: Some("--help".into()) }).unwrap();
+    assert!(c.call(Request::Continue { session: kept, cols: 80, rows: 24 }).is_err(), "it still runs");
+    c.call(Request::Watch).unwrap();
+    c.call(Request::Stop { session: closed }).unwrap();
+    until_ended(&incoming, closed);
+    s.hub.stop_all();
+    c.call(Request::Close { session: closed }).unwrap();
+
+    s.hub = Hub::new(&s.dir.path().join("home"), || {}).unwrap();
+    std::fs::write(s.dir.path().join("home/sessions/77.json"), "broken").unwrap();
+    s.hub.restore().unwrap();
+    let (c, _in) = join(&s, Access::Owner);
+    let Reply::State(state) = c.call(Request::Watch).unwrap() else { panic!() };
+    let [info] = &state.sessions[..] else { panic!("{:?}", state.sessions) };
+    assert_eq!((info.id, info.name.as_str(), info.status, info.can_continue), (kept, "mine", Status::Ended, false));
+    assert!(matches!(c.call(Request::Read { session: kept }).unwrap(), Reply::Text(t) if t.contains("left-42")));
+    c.call(Request::Attach { session: kept, cols: 60, rows: 20 }).unwrap();
+    assert!(c.typed(kept, b"x").is_ok() && c.call(Request::Stop { session: kept }).is_ok(), "nothing happens");
+    assert!(c.call(Request::Continue { session: kept, cols: 80, rows: 24 }).is_err(), "there is no conversation");
+    assert_eq!(shell(&c, &s.repo), 78, "no number is given twice");
+    c.call(Request::Close { session: kept }).unwrap();
+    assert!(!s.dir.path().join(format!("home/sessions/{kept}.json")).exists());
+    s.hub.stop_all();
+}
+
+#[test]
+fn chosen_files_are_committed_and_pushed() {
+    let s = setup();
+    let (c, _in) = join(&s, Access::Owner);
+    let Reply::Project(p) = c.call(Request::AddProject { path: s.repo.clone() }).unwrap() else { panic!() };
+    let Reply::Worktree(w) = c.call(Request::CreateWorktree { project: p.id, name: "work".into(), base: None }).unwrap() else { panic!() };
+    let dir = Path::new(&w.path);
+    let out = |args: &[&str]| String::from_utf8(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).unwrap();
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "user.email", "t@example.com"]);
+    let commit = |files: &[&str], message: &str| {
+        c.call(Request::Commit { path: w.path.clone(), files: files.iter().map(|f| f.to_string()).collect(), message: message.into() })
+    };
+    std::fs::write(dir.join("file.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("*"), "star\n").unwrap();
+    std::fs::write(dir.join("other"), "other\n").unwrap();
+    git(dir, &["add", "other"]);
+    assert!(commit(&["*"], " ").is_err() && commit(&[], "x").is_err() && commit(&["nothing"], "x").is_err());
+    commit(&["*"], "--amend").unwrap();
+    assert_eq!(out(&["show", "--format=%s", "--name-only"]), "--amend\n\n*\n", "only the file with this name");
+    assert!(out(&["status", "--porcelain"]).contains("A  other"), "what was staged stays so");
+    commit(&["other"], "two").unwrap();
+    git(dir, &["mv", "other", "moved"]);
+    std::fs::remove_file(dir.join("*")).unwrap();
+    commit(&["moved", "*"], "three").unwrap();
+    assert_eq!(out(&["ls-files"]), "file.txt\nmoved\n");
+    assert_eq!(out(&["status", "--porcelain"]), " M file.txt\n");
+
+    let push = || c.call(Request::Push { path: w.path.clone() });
+    assert!(push().is_err(), "there is nowhere to send it");
+    let far = s.dir.path().join("far.git");
+    git(s.dir.path(), &["init", "-q", "--bare", "far.git"]);
+    git(dir, &["remote", "add", "origin", &far.to_string_lossy()]);
+    push().unwrap();
+    assert_eq!(out(&["rev-parse", "@{upstream}"]), out(&["rev-parse", "HEAD"]));
+    git(dir, &["commit", "-q", "--amend", "-m", "other"]);
+    assert!(push().is_err(), "nothing is overwritten");
+    let (talk, _in) = join(&s, Access::Talk);
+    assert!(talk.call(Request::Push { path: w.path.clone() }).is_err());
+    assert!(c.call(Request::Commit { path: "/".into(), files: vec!["x".into()], message: "x".into() }).is_err());
+}
+
+#[test]
+fn the_setup_of_a_repository_waits_for_approval() {
+    let s = setup();
+    let write = |text: &str| {
+        std::fs::create_dir_all(Path::new(&s.repo).join(".rustro")).unwrap();
+        std::fs::write(Path::new(&s.repo).join(".rustro/setup"), text).unwrap();
+        git(Path::new(&s.repo), &["add", "."]);
+        git(Path::new(&s.repo), &["commit", "-qm", "setup"]);
+    };
+    write("echo done > made\nfalse\necho no > not-made\n");
+    let (c, incoming) = join(&s, Access::Owner);
+    let Reply::Project(p) = c.call(Request::AddProject { path: s.repo.clone() }).unwrap() else { panic!() };
+    let new = |name: &str| match c.call(Request::CreateWorktree { project: p.id.clone(), name: name.into(), base: None }).unwrap() {
+        Reply::Worktree(w) => w.path,
+        other => panic!("{other:?}"),
+    };
+    let asked = |path: &str| match c.call(Request::Setup { path: path.into() }).unwrap() {
+        Reply::Setup(Some(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    let run = |path: &str, text: &str| c.call(Request::RunSetup { path: path.into(), text: text.into(), cols: 80, rows: 24 });
+    let sessions = || match c.call(Request::Watch).unwrap() {
+        Reply::State(s) => s.sessions,
+        other => panic!("{other:?}"),
+    };
+    let one = new("one");
+    let shown = asked(&one);
+    assert!(!shown.approved && sessions().is_empty(), "nothing runs by itself");
+    assert!(run(&one, "echo something else").is_err());
+    let Reply::Session(i) = run(&one, &shown.text).unwrap() else { panic!() };
+    assert_ne!(until_ended(&incoming, i.id).exit_code, Some(0), "the second command goes wrong");
+    assert!(Path::new(&one).join("made").exists() && !Path::new(&one).join("not-made").exists());
+
+    let two = new("two");
+    let [_, again] = &sessions()[..] else { panic!("it runs by itself now") };
+    assert_eq!((again.agent.as_str(), &again.cwd), ("setup", &two));
+    write("echo changed > made\n");
+    let three = new("three");
+    assert!(!asked(&three).approved && sessions().len() == 2, "a changed file is asked about again");
+    let (talk, _in) = join(&s, Access::Talk);
+    assert!(talk.call(Request::RunSetup { path: three.clone(), text: asked(&three).text, cols: 80, rows: 24 }).is_err());
     s.hub.stop_all();
 }
